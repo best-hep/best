@@ -296,13 +296,16 @@ def exprb2_update(f, A1, Gamma1, A2, Gamma2, dt):
 
 
 def _node_weights(lg, q):
-    """Linear weights in log q between the two nodes (log q values lg) around q, clamped at
-    the ends: (i0, i1, w0, w1). They stand in for the derivative of the interpolated f with
-    respect to its nodal values in the Jacobian of exprb_full (see collision_integrand_batch)."""
-    x = np.clip(np.log(np.maximum(q, 1e-300)), lg[0], lg[-1])
+    """Linear weights in log q between the two nodes (log q values lg) around q: (i0, i1, w0, w1).
+    They stand in for the derivative of the interpolated f with respect to its nodal values in
+    the Jacobian of exprb_full (see collision_integrand_batch). Below the grid the first node
+    takes the weight; above it f is the falling tail the rates extrapolate, which does not
+    follow the last node: no weight."""
+    x = np.maximum(np.log(np.maximum(q, 1e-300)), lg[0])
     i1 = np.clip(np.searchsorted(lg, x), 1, len(lg) - 1); i0 = i1 - 1
     w1 = (x - lg[i0]) / (lg[i1] - lg[i0])
-    return i0, i1, 1.0 - w1, w1
+    on = x <= lg[-1]
+    return i0, i1, on * (1.0 - w1), on * w1
 
 
 def _phi_apply(J, v, dt, k=1):
@@ -1010,7 +1013,7 @@ class BEST:
             target_node = int(np.argmin(np.abs(self.r_grids[target_species] - q1_mag)))
 
         # _node_weights: linear weights in log q between the two neighbouring nodes
-        # (clamped at the ends). They stand in for the derivative of the interpolated f
+        # (clamped below the grid, none above it). They stand in for the derivative of the interpolated f
         # with respect to its nodal values: the exact chain factor of the
         # log(1/f + eta) interpolation, f(q)(1 + eta f(q)) / (f_i (1 + eta f_i)),
         # is unbounded at nodes sitting at the floor and would make the matrix
