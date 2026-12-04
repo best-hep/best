@@ -1,5 +1,13 @@
 # Changelog
 
+### v1.3.7
+- Fixed (since 1.3.0): `exprb_full` could return wrong, even negative,
+  values of f where f is small. The matrix whose exponential it takes has
+  entries of very different size, and the small ones were lost to rounding.
+  The matrix is now rescaled before the exponential and the result scaled
+  back. The zero-mode steps of `exprb`, `exprb2` and `exprb_seq` use the
+  same routine.
+
 ### v1.3.6
 - Fixed (since 1.3.0): in the Jacobian of `exprb_full` a momentum above the
   grid counted for the last node, although f is there the tail the rates

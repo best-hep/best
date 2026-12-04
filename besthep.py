@@ -311,15 +311,18 @@ def _node_weights(lg, q):
 def _phi_apply(J, v, dt, k=1):
     """dt phi_k(dt J) v for k = 1, 2 (phi_1(z) = (e^z - 1)/z, phi_2 = (phi_1 - 1)/z), read off the
     exponential of the augmented matrix [[dt J, dt v, 0], [0, 0, 1], [0, 0, 0]] (k = 2; k = 1 without
-    the last row and column)."""
-    from scipy.linalg import expm
+    the last row and column). The matrix is rescaled before the exponential and the result scaled
+    back, exp(M) = T exp(T^-1 M T) T^-1 with T diagonal (LAPACK's balancing): its entries are of very
+    different size, and without this the small values of f are lost to rounding."""
+    from scipy.linalg import expm, lapack
     n = len(v)
     M = np.zeros((n + k, n + k))
     M[:n, :n] = dt * J
     M[:n, n] = dt * v
     for i in range(k - 1):
         M[n + i, n + i + 1] = 1.0
-    return expm(M)[:n, n + k - 1]
+    M, _, _, scale, _ = lapack.dgebal(M, scale=1)
+    return scale[:n] * expm(M)[:n, n + k - 1] / scale[n + k - 1]
 
 
 def assemble_A_Gamma(f, gain, loss, stat):
