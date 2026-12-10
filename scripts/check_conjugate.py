@@ -35,7 +35,7 @@ Checked:
      (1+eps)/(1-eps) and the two decay channels of N likewise;
   4. at eps = 0 the paired species have equal rates to rounding although every
      integrator draws its own samples (the unpaired reference does not), also when
-     the backward fallback integration is forced on every node and after an
+     the gain fallback integration is forced on every node and after an
      exprb_seq step (a pair is one substep);
   5. a run of the paired set with Phi, Phibar prescribed: the asymmetry
      f_l - f_lbar of the direct run against the linear asymmetry equation
@@ -67,8 +67,8 @@ chance (up to about one in five when one node dominates both the difference and
 the spread); such a FAIL is repeated before it is read as a defect. On common
 samples the spread is zero
 and the quantities must agree to the rounding of a sum over the samples
-(ROUNDING). The solver combines the iterations of every integration with one
-weight per iteration so that the columns stay on common samples; Vegas'
+(ROUNDING). The solver averages the iterations of every integration with
+equal weights, so that the columns stay on common samples; Vegas'
 inverse-covariance weighting of the columns would not keep them there.
 
 Usage: python3 scripts/check_conjugate.py
@@ -314,11 +314,11 @@ check("paired: rates of l and lbar, Phi and Phibar equal to rounding", d < ROUND
 diff = max(rel(rr0[0]['l'], rr0[0]['lbar']), rel(rr0[0]['Phi'], rr0[0]['Phibar']))
 check("unpaired: the two integrations differ (Monte Carlo noise)", diff > ROUNDING, f"rel diff {diff:.1e}")
 with quiet:
-    sp0.bw_fallback_rel_err = 0.0                       # the direct backward integration on every node
+    sp0.gain_fallback_ratio = 0.0                     # the gain on its own map on every node
     rp0 = sp0._compute_rates_vegas(['decA', 'decB'], t=0.0)
 d = mirror_diff(sp0, rp0[0])
-check("paired, backward fallback on every node: equal to rounding", d < ROUNDING,
-      f"rel diff {d:.1e}, fallback taken on {sp0.error_stats.get('bw_fallback', 0)} nodes")
+check("paired, gain fallback on every node: equal to rounding", d < ROUNDING,
+      f"rel diff {d:.1e}, fallback taken on {sp0.error_stats.get('gain_fallback', 0)} nodes")
 with quiet:
     sp0 = build(paired=True, eps=0.0)
     sp0.evolve_step(0.05, active_processes=['decA', 'decB', 'risA', 'risB'], adapt_dt=False, method='exprb_seq')

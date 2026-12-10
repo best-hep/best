@@ -32,7 +32,7 @@ def solver(f, n_grid, q_min=0.01, neval=1000, nitn=2, M2=None):
         s = BEST(q_min=q_min, q_max=50.0, n_grid=n_grid)
         s.initialize_species('phi', f, stat='boson', mass=m)
         s.add_process('el', ['phi', 'phi'], ['phi', 'phi'], M2 or const(1.0), neval=neval, nitn=nitn)
-        s.bw_fallback_rel_err = float('inf')
+        s.gain_fallback_ratio = float('inf')
     return s
 
 
@@ -110,7 +110,7 @@ def solver2(f_chi):
         s.initialize_species('phi', lambda q: 1e-3 * np.exp(-(np.sqrt(np.asarray(q, float)**2 + m * m) - m) / 2.0), stat='boson', mass=m)
         s.initialize_species('chi', f_chi, stat='boson', mass=m_chi)
         s.add_process('sc', ['phi', 'chi'], ['phi', 'chi'], mesq2, neval=neval, nitn=6)
-        s.bw_fallback_rel_err = float('inf')
+        s.gain_fallback_ratio = float('inf')
     return s
 sb, sh = solver2(lambda q: h_chi(q) + bump2(q)), solver2(h_chi)
 qq = np.linspace(0.002, 0.5, 40001)
@@ -170,7 +170,7 @@ for q_b in (0.1, 0.05):
             s.initialize_species('phi', be(2.0, 1.0, 4.0), stat='boson', mass=4.0)
             s.initialize_species('chi', f_chi, stat='boson', mass=1.0)
             s.add_process('dec', ['phi'], ['chi', 'chi'], const(3.0), neval=neval, nitn=6)
-            s.bw_fallback_rel_err = float('inf')
+            s.gain_fallback_ratio = float('inf')
             s.zero_mode['phi'] = s.zero_mode['chi'] = 0.0
         return s
     sb, sh = solver3(lambda q: h_dec(q) + bump3(q)), solver3(h_dec)
@@ -194,7 +194,7 @@ for tag, species, process, mu in (("phi phi <-> chi chi", {'phi': 1.0, 'chi': 0.
         for sp, mass in species.items():
             s.initialize_species(sp, be(1.5, mu[sp], mass), stat='boson', mass=mass)
         s.add_process('p', *process, const(2.0), neval=1000, nitn=2)
-        s.bw_fallback_rel_err = float('inf')
+        s.gain_fallback_ratio = float('inf')
         for sp, mass in species.items():
             s.zero_mode[sp] = 0.02**3 / (6 * np.pi**2) / np.expm1((mass - mu[sp]) / 1.5)
         s.compute_rates(['p'])
@@ -219,7 +219,7 @@ for tag, species, process, tgt, rest in (("phi chi <-> phi chi, chi at rest", {'
         for sp, (mass, mu) in species.items():
             s.initialize_species(sp, be(2.0, mu, mass), stat='boson', mass=mass)
         s.add_process('p', *process, mesq3([species[l][0] for l in process[0] + process[1]]), neval=neval, nitn=4)
-        s.bw_fallback_rel_err = float('inf')
+        s.gain_fallback_ratio = float('inf')
         for sp in species:
             s.zero_mode[sp] = 0.05
         mc, gl = s._zero_mode_sampled('p', tgt, rest, 0.0), s._zero_mode_rates('p', tgt, rest, 0.0)
@@ -235,7 +235,7 @@ for q_b in (0.1, 0.05):
             s.initialize_species('chi', be(2.0, 0.5), stat='boson', mass=1.0)
             s.initialize_species('phi', f_phi, stat='boson', mass=0.5)
             s.add_process('brem', ['chi', 'chi'], ['chi', 'chi', 'phi'], const(50.0), neval=neval, nitn=4)
-            s.bw_fallback_rel_err = float('inf')
+            s.gain_fallback_ratio = float('inf')
             s.zero_mode['phi'] = s.zero_mode['chi'] = 0.0
         return s
     sb, sh = solver4(lambda q: h_phi(q) + bump4(q)), solver4(h_phi)

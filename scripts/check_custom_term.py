@@ -29,7 +29,7 @@ def be_(E, Tx): return 1.0 / np.expm1(E / Tx)
 
 def build(seed_N=False):
     sol = BEST(q_min=0.05, q_max=15.0, n_grid=24); sol.verbose = False
-    sol.bw_fallback_rel_err = np.inf
+    sol.gain_fallback_ratio = np.inf
     sol.initialize_species('N', (lambda q: 0.0) if seed_N else (lambda q: 0.5 * fd_(np.sqrt(q * q + mN * mN), 1.2)),
                            stat='fermion', mass=mN, dof=2)
     sol.initialize_species('Phi', lambda q: be_(np.sqrt(q * q + mP * mP), 1.0), stat='boson', mass=mP, dof=2)

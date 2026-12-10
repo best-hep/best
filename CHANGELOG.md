@@ -1,5 +1,54 @@
 # Changelog
 
+### v1.3.8
+- Fixed: on a grid that spans many decades, the rates of a process with four
+  or more legs missed part of the integral, and a run lost particles (seen
+  for a hard particle that scatters off a soft thermal bath). The momentum of
+  a sampled leg was drawn in equal steps of p up to the top of the grid, and
+  almost all of these steps lie far above the momenta that matter. It is now
+  drawn along the axis of its species' grid: in equal steps of ln p on a
+  logarithmic grid.
+- Fixed: a reaction with a threshold, seen from an incoming particle (two
+  light particles into heavier ones), came out noisy and too low on the rate
+  passes running upwards in momentum. The other incoming particle was sampled
+  over all momenta of the grid, although only those above the threshold
+  count. The window and the cone of 1.3.4 now bound it too.
+- Fixed: the gain rate of a grid point could come out far too low and still
+  carry a small error. This happened far from balance (a hard particle that
+  scatters off a soft thermal bath), just below a sharp line of a
+  distribution, and for a species observed as a product of a reaction. The
+  gain was taken from the Vegas map it shares with the loss, and that map
+  follows the larger of the two. The gain is now integrated on a map of its
+  own wherever the samples common to the two directions take nothing off the
+  error of the net rate. Where that map has not adapted to a new grid point,
+  the integration is repeated (`Vegas errors - Repeated` in the summary of a
+  step). For a product, the backward fallback of earlier versions had
+  integrated the loss.
+- `gain_fallback_ratio` replaces `bw_fallback_rel_err` (default 1; 0: the
+  gain on its own map at every grid point, inf: at none). `gain_repeat_ratio`
+  sets when the integration is repeated (default 2; inf: never). In
+  `error_stats` the counter `bw_fallback` is now `gain_fallback`.
+- Fixed: where a process is observed at two or more of its legs (two species
+  that scatter off each other, both evolved; the two products of a decay), a
+  rate could come out far off at the first grid points of a leg's rate pass.
+  All the observed legs of a process shared its Vegas maps. The maps are now
+  kept per observed leg.
+- Fixed: where the Vegas samples seldom hit a narrow part of an integrand, a
+  rate came out too low on every rate pass (seen for φφ ↔ φφφφ with a mass
+  far below the temperature). The iterations of an integration were combined
+  with weights from their own errors, and the iteration that missed the
+  narrow part decided the result. The iterations are now averaged with equal
+  weights. Where the samples are too few, a rate then scatters about its
+  value from pass to pass, and more samples per iteration (`neval`) narrow
+  the scatter.
+- Fixed: with a method that makes more than one rate pass in a step (`heun`,
+  the default, `exprb2`, `exprb_seq`), the rates at the first grid points of
+  a later pass came out noisy and, next to a sharp line, too low. The passes
+  of a step run in the same direction, and a later pass started with the
+  Vegas integrators adapted to the other end of the group's grid points. It
+  now starts from copies the integrators left at the grid points of their
+  first use.
+
 ### v1.3.7
 - Fixed (since 1.3.0): `exprb_full` could return wrong, even negative,
   values of f where f is small. The matrix whose exponential it takes has

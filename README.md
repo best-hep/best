@@ -422,7 +422,7 @@ A pair is integrated on the same Vegas samples, slot by slot, so f_l − f_l̄
 carries the Monte Carlo noise of order ε times the rate and not the noise of
 two independent rates; the solver checks that the two processes match slot by
 slot and treats the pair as one integration everywhere (quality control,
-backward fallback, `exprb_seq`). There is no ε in the solver: the asymmetry is
+gain fallback, `exprb_seq`). There is no ε in the solver: the asymmetry is
 whatever the matrix elements produce, and their consistency (CPT, unitarity,
 the real-intermediate-state subtraction) is the user's. The effective set of
 decays and inverse decays at order ε (Hahn-Woernle, Plümacher & Wong 2009, HPW) is

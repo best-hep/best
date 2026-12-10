@@ -115,6 +115,15 @@ def grid_weights(q):
     return w * q                                     # d q = q d ln q
 
 
+def _log_spaced(q):
+    """Whether the grid q is in equal steps of ln q."""
+    q = np.asarray(q, float)
+    if not np.all(q > 0.0):
+        return False
+    steps = np.diff(np.log(q))
+    return bool(np.allclose(steps, steps.mean(), rtol=1e-2, atol=1e-12))
+
+
 # ======================================================================
 # Interpolation with power-law / exponential extrapolation
 # ======================================================================
@@ -153,12 +162,9 @@ class ExtrapolatingInterp:
 
         # interpolate on the same axis as the grid scale (auto-detected):
         # log-spaced grid -> log(r) axis; linear grid -> r axis (unchanged).
-        lr = np.log(r_grid)
-        self._log_axis = (np.all(r_grid > 0)
-                          and np.allclose(np.diff(lr), np.diff(lr).mean(),
-                                          rtol=1e-2, atol=1e-12))
+        self._log_axis = _log_spaced(r_grid)
 
-        x_grid = lr if self._log_axis else r_grid
+        x_grid = np.log(r_grid) if self._log_axis else r_grid
         self._y_spline = PchipInterpolator(x_grid, y)
         self._x_lo, self._x_hi = float(x_grid[0]), float(x_grid[-1])
 
@@ -393,7 +399,11 @@ class BEST:
                             # variance underflows (x^2 < 2.2e-308, i.e. |x| < sqrt(tiny) ~ 1.5e-154)
                             # and the weighted average of the joint columns divides by it
     verbose = False         # dev/debug output
-    bw_fallback_rel_err = 0.3
+    gain_fallback_ratio = 1.0   # the gain is integrated on its own map where the variance of the net rate reaches this
+                                # many times the variances of the two directions added: at 1 their common samples
+                                # take nothing off the error of the net (0: at every grid point, inf: at none)
+    gain_repeat_ratio = 2.0     # that integration is repeated where the relative error of its last iteration is more than
+                                # this many times the one at the grid point before: its map had not adapted (inf: never)
     zero_mode_sampled = True  # the parts of a process with legs in zero modes and four or more legs in motion
                               # are Monte Carlo passes of their own (_zero_mode_sampled); False leaves them out
     J_SIG = 1.0             # exprb_full: an entry of the Monte Carlo Jacobian is used only if
@@ -485,6 +495,10 @@ class BEST:
         self._legs_at_rest = ()               # a zero-mode term integrated by the Monte Carlo (_zero_mode_sampled): its legs frozen at rest,
         self._rest_scale = (1.0, 1.0)         # and their weights in the forward and in the reverse direction
         self.vegas_integrators = {}
+        self._gain_error = {}                 # {(process[leg], group): relative error of the last iteration of the gain's last integration on its own map}
+        self._rate_pass = 0                   # the running number of the rate pass
+        self._map_trail = {}                  # {integrator: (pass and grid point of its last use, whether that was its first use in the
+                                              # pass, the grid point of such a first use and the copy it left there)}
         self._integrator_suffix = ''
         self._analytical_integrators = {}
         self.error_stats = {'dropped': 0, 'neglected': 0, 'rel_errs': []}
@@ -569,10 +583,8 @@ class BEST:
         same neval, nitn and alpha, and a reverse |M|^2 for both members or for
         neither; the two species of a slot must keep the same mass (checked at every
         rate pass). The adaptation of the common integrator and the quality control
-        of a grid point act on the CP-even sum of the pair, and the iterations are
-        combined with one weight per iteration (the inverse variance of that sum),
-        so two processes whose sum vanishes (a subtracted remainder) are registered
-        unpaired. A paired
+        of a grid point act on the CP-even sum of the pair, so two processes whose
+        sum vanishes (a subtracted remainder) are registered unpaired. A paired
         process that is active without its partner is still integrated with the
         partner's columns; only the booking of the partner is suppressed.
         """
@@ -791,7 +803,7 @@ class BEST:
     # ------------------------------------------------------------------
     # Vegas integrator setup
     # ------------------------------------------------------------------
-    def setup_collision_integrator(self, process_name, section=None, mode='net', key_name=None):
+    def setup_collision_integrator(self, process_name, section=None, mode='net', key_name=None, r_index=0):
         suffix = getattr(self, '_integrator_suffix', '')
         proc_key = (process_name if key_name is None else key_name) + suffix
 
@@ -833,7 +845,18 @@ class BEST:
         if not isinstance(entry, self._vegas.Integrator):
             # restored from checkpoint as AdaptiveMap: rebuild the Integrator on it
             self.vegas_integrators[proc_key][key] = self._vegas.Integrator(entry, mpi=True)
-        return self.vegas_integrators[proc_key][key]
+        # The integrator is carried from grid point to grid point, and a rate pass that starts where the last one
+        # ended finds it adapted there. A copy stays behind as it leaves the grid point of its first use in a pass.
+        # A pass that starts nearer to that grid point than to the one the integrator is at (the second pass of a
+        # step runs in the direction of the first) starts from the copy.
+        integrator = self.vegas_integrators[proc_key][key]
+        last, at, first, home, kept = self._map_trail.pop(integrator, (None, r_index, False, r_index, None))
+        if first:
+            home, kept = at, self._vegas.Integrator(integrator)
+        if abs(r_index - home) < abs(r_index - at):
+            integrator = self.vegas_integrators[proc_key][key] = self._vegas.Integrator(kept)
+        self._map_trail[integrator] = (self._rate_pass, r_index, last != self._rate_pass, home, kept)
+        return integrator
 
     @staticmethod
     def _two_body_window(E_t, p_t, m_t, m_s, m_c, target_alone, p_max):
@@ -1174,9 +1197,9 @@ class BEST:
         # moves with the observed momentum (with a leg at rest it opens from a point at a threshold). These legs are
         # generated by two-body kinematics instead, one after the other: leg k against the system of the legs that
         # remain, whose mass is drawn between their threshold and what leg k leaves. Every sample with Q above the
-        # threshold is then allowed, and the variables of a leg are fractions (of the mass range, of the solid angle),
-        # mapped linearly from the leg's ranges of the integration domain. The legs across from the pair come first:
-        # they set Q.
+        # threshold is then allowed, and the variables of a leg are fractions (of the mass range, of the ranges of the
+        # two angles), mapped linearly from the leg's ranges of the integration domain. The legs across from the pair
+        # come first: they set Q.
         sampled.sort(key=lambda i: (i < n_in) == (s_idx < n_in))
         n_across = sum((i < n_in) != (s_idx < n_in) for i in sampled)
         box = self.q_max * self.domain_extension - self.q_min
@@ -1184,36 +1207,58 @@ class BEST:
         p_t = q1_mag / a
         E_t = np.sqrt(p_t**2 + masses[target_idx]**2)
         p_max = self.q_max * self.domain_extension / a
+        # A momentum is drawn along the axis of its species' grid: in equal steps of p on a linear grid, of
+        # ln(p - lo + soft) on a logarithmic one, lo the lower end of the leg's range and soft the bottom of the grid.
+        # A range of many decades then gets its samples per decade, as it gets its grid points.
+        soft = self.q_min / a
+        log_axis = {s: _log_spaced(self.r_grids[s]) for s in set(all_species)}
+
+        def draw(frac, lo, hi, species):
+            """The momentum at the fraction frac of the range from lo to hi, and d p / d frac."""
+            if not log_axis[species]:
+                return lo + frac * (hi - lo), hi - lo
+            span = np.log1p((hi - lo) / soft)
+            p = lo + soft * np.expm1(frac * span)
+            return p, (p - lo + soft) * span
+
+        # The polar angle of a two-body decay shares the energy between its two legs. Where one of the legs generated
+        # so is on a logarithmic grid, cos* is drawn in logarithmic steps towards both of its ends (one leg soft, or the
+        # other), over reach: the e-folds from the bottom of the grid to the top of the sampled momenta. Where none is,
+        # reach is zero and the steps are equal.
+        reach = (np.log(p_max / soft) if any(log_axis[all_species[k]] for k in sampled[n_across:] + [s_idx, c_idx])
+                 else 0.0)
         # sign with which each leg enters R: p_s + p_c = R
         r_sign = np.array([1.0] * n_in + [-1.0] * n_out)
         if pair_side == 'in':
             r_sign = -r_sign
-        # A single free leg on the side opposite to the target (the parent, seen from a product of its decay; the
-        # particle that meets a leg at rest): with T = (T0, p_t), the target and the legs at rest, the free legs on the
-        # target's side share q = p - T and need q^2 at least their threshold, T0 E - p_t p cos <= B. That holds on a
-        # window of the leg's momentum and, at each momentum, inside a cone about the target, both moving with the
-        # observed momentum. The leg is sampled over that window and that cone (fractions again, of its two ranges of
-        # the domain), and the other sampled legs follow from q by two-body kinematics as above.
-        lone = len(opposite) == 1
+        # A single leg across from the pair (the other incoming particle of 2 -> n; the parent, seen from a product of
+        # its decay; the particle that meets a leg at rest): the pair's side receives q = p - T, T = (T0, p_t) being
+        # what the target and the legs at rest take from the leg -- minus what they add to it where the target is
+        # across as well, T then pointing against the target --, and its legs need q^2 at least their threshold,
+        # T0 E - p_t p cos <= B. That holds on a window of the leg's momentum and, at each momentum, inside a cone
+        # about T, both moving with the observed momentum. The leg is sampled over that window and that cone
+        # (fractions again, of its two ranges of the domain), and the other sampled legs follow from q by two-body
+        # kinematics as above.
+        lone = n_across == 1
         from_Q = n_across < len(sampled)                # legs generated from the four-momentum their side shares
         if lone:
             m_l = masses[sampled[0]]
-            T0 = E_t - sum(r_sign[k] * masses[k] for k in frozen)
+            T0 = -(r_sign[target_idx] * E_t + sum(r_sign[k] * masses[k] for k in frozen))
             T2 = T0**2 - p_t**2
-            B = 0.5 * (m_l**2 + T2 - sum(masses[j] for j in same)**2)
+            B = 0.5 * (m_l**2 + T2 - sum(masses[j] for j in pair)**2)
             # the window in energy, between the roots of T2 E^2 - 2 T0 B E + B^2 + (p_t m_l)^2 (the cone closing): from
             # the leg's mass where it may be at rest, to the top of the sampled momenta unless T is timelike with T0 > 0
             den = T0 * B + p_t * np.sqrt(max(B**2 - T2 * m_l**2, 0.0))
-            E_lo = m_l if B > T0 * m_l else (B**2 + (p_t * m_l)**2) / den if den > 0.0 else np.inf
+            E_lo = m_l if B >= T0 * m_l else (B**2 + (p_t * m_l)**2) / den if den > 0.0 else np.inf
             E_hi = min(den / T2 if T2 > 0.0 and T0 > 0.0 else np.inf, np.sqrt(p_max**2 + m_l**2))
             k_lo, k_hi = ((np.sqrt(max(E_lo**2 - m_l**2, 0.0)), np.sqrt(max(E_hi**2 - m_l**2, 0.0)))
                           if E_lo < E_hi else (p_max, p_max))               # closed: no sample is allowed
 
-        def two_body(R0, Rx, Ry, Rz, m_1, m_2, cos_st, phi_st):
-            """Leg 1 of the two-body decay of the four-momentum R into the masses m_1 and m_2, at the angles
-            (cos_st, phi_st) in the rest frame of R, boosted back. Returns (open, p_x, p_y, p_z, E, p*/(4 pi M_R)):
-            the last is the phase space per unit of the two angular fractions, d Phi_2 = p*/(16 pi^2 M_R) dOmega*,
-            dOmega* = 4 pi du dv."""
+        def two_body(R0, Rx, Ry, Rz, m_1, m_2, u, phi_st):
+            """Leg 1 of the two-body decay of the four-momentum R into the masses m_1 and m_2, at the fraction u of
+            the range of cos* and the azimuth phi_st in the rest frame of R, boosted back. Returns (open, p_x, p_y,
+            p_z, E, phase): the last is the phase space per unit of u and of the azimuthal fraction v,
+            d Phi_2 = p*/(16 pi^2 M_R) dOmega*, dOmega* = 2 pi (d cos*/du) du dv."""
             N = R0.shape[0]
             Rmag = np.sqrt(Rx**2 + Ry**2 + Rz**2)
             M2 = R0**2 - Rmag**2
@@ -1222,7 +1267,13 @@ class BEST:
             # two-body decay of R in its rest frame: E*, p*
             E_star = (MR**2 + m_1**2 - m_2**2) / (2.0 * MR)
             p_star = np.sqrt(np.maximum(E_star**2 - m_1**2, 0.0))
-            sin_st = np.sqrt(1.0 - cos_st**2)
+            if reach:           # 1 -+ cos* in logarithmic steps (the factor e per 1/(2 reach) of u) down to exp(-reach)
+                tanh_u = np.tanh(reach * (u - 0.5))
+                cos_st = tanh_u / np.tanh(0.5 * reach)
+                stretch = reach * (1.0 - tanh_u**2) / (2.0 * np.tanh(0.5 * reach))      # (d cos*/du)/2
+            else:               # its limit without reach
+                cos_st, stretch = 2.0 * u - 1.0, 1.0
+            sin_st = np.sqrt(np.maximum(1.0 - cos_st**2, 0.0))     # the ratio of the two tanh may round above 1
             # boost along R-hat (gamma = R0/M_R, beta = |R|/R0); a recoil at rest
             # is the limit beta -> 0 with any direction serving as the axis
             gam = np.where(valid, R0 / MR, 1.0)
@@ -1241,7 +1292,7 @@ class BEST:
             sx = p_perp * (np.cos(phi_st) * e1x + np.sin(phi_st) * e2x) + p_par * nx
             sy = p_perp * (np.cos(phi_st) * e1y + np.sin(phi_st) * e2y) + p_par * ny
             sz = p_perp * (np.cos(phi_st) * e1z + np.sin(phi_st) * e2z) + p_par * nz
-            return valid, sx, sy, sz, E_1, p_star / (4.0 * np.pi * MR)
+            return valid, sx, sy, sz, E_1, p_star / (4.0 * np.pi * MR) * stretch
 
         @vegas_mod.lbatchintegrand
         def integrand_exact(x, wgt=None):
@@ -1264,29 +1315,29 @@ class BEST:
                     ph = np.zeros(N)
                 else:
                     ph = x[:, col]; col += 1
-                if k_pos < n_across and not lone:       # across from the pair, where any momentum is allowed
+                if k_pos < n_across and not lone:       # one of several legs across from the pair: any momentum
                     p_lo = self.q_min / a if all_species[k] in self.zero_mode else 0.0      # below q_min belongs to the zero mode
-                    p = p_lo + (q_mag - self.q_min) / box * (p_max - p_lo)
+                    p, dp = draw((q_mag - self.q_min) / box, p_lo, p_max, all_species[k])
                     E = np.sqrt(p**2 + masses[k]**2)
                     mom_x[k] = p * np.sin(th) * np.cos(ph)
                     mom_y[k] = p * np.sin(th) * np.sin(ph)
                     mom_z[k] = p * np.cos(th)
                     energies[k] = E
-                    measure *= p**2 * (p_max - p_lo) / box * np.sin(th) / ((2.0 * np.pi)**3 * 2.0 * E)
+                    measure *= p**2 * dp / box * np.sin(th) / ((2.0 * np.pi)**3 * 2.0 * E)
                 else:
                     if k_pos < n_across:                # the lone leg
-                        p = k_lo + (q_mag - self.q_min) / box * (k_hi - k_lo)
+                        p, dp = draw((q_mag - self.q_min) / box, k_lo, k_hi, all_species[k])
                         E = np.sqrt(p**2 + masses[k]**2)
                         h = np.minimum((B - T0 * E) / p_t + p, 2.0 * p)        # the cone: p (1 - cos) from 0 to h
                         open_ = h > 0.0
                         d = np.where(open_, h * th / np.pi, 0.0)
-                        px, py, pz = np.sqrt(d * (2.0 * p - d)), np.zeros(N), p - d
-                        jac = p * h * (k_hi - k_lo) / ((2.0 * np.pi)**3 * 2.0 * E)     # d^3p/((2 pi)^3 2 E), d^3p = p dp d[p (1 - cos)] dphi
+                        px, py, pz = np.sqrt(d * (2.0 * p - d)), np.zeros(N), -r_sign[target_idx] * (p - d)
+                        jac = p * h * dp / ((2.0 * np.pi)**3 * 2.0 * E)     # d^3p/((2 pi)^3 2 E), d^3p = p dp d[p (1 - cos)] dphi
                     else:                               # on the pair's side
                         m_rest = sum(masses[j] for j in sampled[k_pos + 1:]) + m_s + m_c       # threshold of the legs that remain
                         width = np.sqrt(np.maximum(Q0**2 - Qx**2 - Qy**2 - Qz**2, 0.0)) - masses[k] - m_rest
                         M_rest = m_rest + (q_mag - self.q_min) / box * width
-                        open_, px, py, pz, E, phase = two_body(Q0, Qx, Qy, Qz, masses[k], M_rest, 2.0 * th / np.pi - 1.0, ph)
+                        open_, px, py, pz, E, phase = two_body(Q0, Qx, Qy, Qz, masses[k], M_rest, th / np.pi, ph)
                         p = np.sqrt(px**2 + py**2 + pz**2)
                         jac = phase * M_rest * width / np.pi            # d Phi_2 of leg k and the rest, times d M_rest^2/(2 pi)
                     inside &= open_ & (p <= p_max)
@@ -1308,7 +1359,7 @@ class BEST:
                     continue
                 R0 += r_sign[k] * energies[k]
                 Rx += r_sign[k] * mom_x[k]; Ry += r_sign[k] * mom_y[k]; Rz += r_sign[k] * mom_z[k]
-            valid, sx, sy, sz, E_s, phase = two_body(R0, Rx, Ry, Rz, m_s, m_c, 2.0 * u_cos - 1.0, 2.0 * np.pi * u_phi)
+            valid, sx, sy, sz, E_s, phase = two_body(R0, Rx, Ry, Rz, m_s, m_c, u_cos, 2.0 * np.pi * u_phi)
             valid &= inside
             p_s = np.sqrt(sx**2 + sy**2 + sz**2)
             E_c = R0 - E_s
@@ -1389,17 +1440,14 @@ class BEST:
             # amount set by their covariance under the map, not by the samples: on
             # a map adapted at a neighbouring node (a group integrating a block of
             # nodes) this reaches 1e-3 of the rate, as a drift of the conserved
-            # numbers (Mdecay, 1.3.1). The iterations' own estimates are combined
-            # instead with one weight per iteration, the inverse variance of the
-            # sum column (the CP-even sum of a pair), so that every column is
-            # combined alike and the directions stay on common samples.
+            # numbers (Mdecay, 1.3.1). The iterations' own estimates are averaged
+            # instead, each with the same weight, so that every column is combined
+            # alike and the directions stay on common samples. A weight from an
+            # iteration's own error favours the iteration that missed a narrow part
+            # of the integrand: its value is low, and so is its error.
             results = res.itn_results
-            sdevs = [(r[0] if np.ndim(r) else r).sdev for r in results]
-            weights = [(min(sdevs) / sd)**2 for sd in sdevs] if min(sdevs) > 0.0 else [1.0] * len(results)   # relative: no overflow
-            total = weights[0] * results[0]
-            for w, r in zip(weights[1:], results[1:]):
-                total = total + w * r
-            return total / sum(weights)
+            last = results[-1][0] if np.ndim(results[-1]) else results[-1]      # the sum column of the last iteration
+            return sum(results[1:], results[0]) / len(results), rel_err(last)   # and its relative error, on the map at its best
 
         for process_name in active_processes:
             config = self.process_configs[process_name]
@@ -1411,19 +1459,21 @@ class BEST:
             nitn  = config.get('nitn', 2)
             alpha = config.get('alpha', 0.5)
             partner = config['cp_conjugate']
-            key_name = process_name if partner is None else min(process_name, partner)
+            slot, sign = self._target_slot(config, species)
+            # The maps are kept per observed leg: the integrand of another leg of the process lives at other
+            # momenta, and a map adapted to it misses this one
+            key_name = f"{process_name if partner is None else min(process_name, partner)}[{slot}]"
             key = key_name + getattr(self, '_integrator_suffix', '')
             # (species, process) of every column pair returned by the integrand
             members = [(species, process_name)]
             if partner is not None:
-                slot, _ = self._target_slot(config, species)
                 members.append(((self.process_configs[partner]['input'] + self.process_configs[partner]['output'])[slot], partner))
 
             # ---- joint pass ----
-            integrator_j = self.setup_collision_integrator(process_name, section, 'joint', key_name=key_name)
+            integrator_j = self.setup_collision_integrator(process_name, section, 'joint', key_name=key_name, r_index=r_index)
             batch_j = self.collision_integrand_batch(
                 process_name, species, r_target, mode='joint', t=t)
-            res = integrate(integrator_j, batch_j, nitn, neval, alpha)
+            res, _ = integrate(integrator_j, batch_j, nitn, neval, alpha)
             results = [(res[1 + 2 * m], res[2 + 2 * m]) for m in range(len(members))]   # correlated gvars
             J_rows = [None] * len(members)
             if want_J:
@@ -1458,28 +1508,45 @@ class BEST:
                         row = np.where(keep, row, 0.0)
                     J_rows.append(row)
 
-            # ---- fallback: BW on its own map; chosen by the variance of the net ----
+            # ---- fallback: the gain on its own map, where the common samples do not pay ----
+            # The two directions share their samples for the error that cancels in the net
+            # rate. Where none does (the variance of the net is the sum of the two, or more),
+            # they live at different momenta, the common map follows the larger of them, and
+            # the gain is integrated on a map of its own: the direction that produces the
+            # observed species, backward for an incoming leg and forward for a product. Its
+            # value is taken without a comparison of errors: a map that misses part of an
+            # integrand returns the smaller error.
             # One decision per integration, on the sum over the members: a pair is
             # replaced, kept, zeroed or dropped as a whole, so that its members
             # stay on common samples
             rf_all, rb_all = results[0] if partner is None else (results[0][0] + results[1][0], results[0][1] + results[1][1])
             direct = None
-            if rel_err(rb_all) > self.bw_fallback_rel_err:
-                integrator_b = self.setup_collision_integrator(process_name, section, 'backward', key_name=key_name)
-                batch_b = self.collision_integrand_batch(
-                    process_name, species, r_target, mode='backward', t=t)
-                res_b = integrate(integrator_b, batch_b, nitn, neval, alpha)
-                direct = [res_b] if partner is None else [res_b[1 + m] for m in range(len(members))]
-                rb_direct = res_b if partner is None else res_b[0]
-                if (rb_direct - rf_all).sdev < (rb_all - rf_all).sdev:   # by the error of the net: the joint
-                    results = [(rf, d) for (rf, _), d in zip(results, direct)]   # estimate shares its samples with FW
-                    rb_all = rb_direct
-                    self.error_stats['bw_fallback'] = self.error_stats.get('bw_fallback', 0) + 1
+            if (rb_all - rf_all).var >= self.gain_fallback_ratio * float(rf_all.var + rb_all.var):   # float: inf * 0 is then nan (no fallback) without numpy's warning
+                gain = 'backward' if sign > 0 else 'forward'
+                integrator_g = self.setup_collision_integrator(process_name, section, gain, key_name=key_name, r_index=r_index)
+                batch_g = self.collision_integrand_batch(
+                    process_name, species, r_target, mode=gain, t=t)
+                res_g, err = integrate(integrator_g, batch_g, nitn, neval, alpha)
+                # The map comes from the grid point before. Where the error of its last iteration is more than
+                # gain_repeat_ratio times the one it had there, it had not adapted to this grid point, and the
+                # iterations before the last saw less of the integrand. The integration is repeated while the
+                # error stays that high and keeps falling: the map adapts with every repeat.
+                low, high = self.gain_repeat_ratio * self._gain_error.get((key, section), np.inf), np.inf
+                while low < err < high:
+                    high = err
+                    res_g, err = integrate(integrator_g, batch_g, nitn, neval, alpha)
+                    self.error_stats['gain_repeated'] = self.error_stats.get('gain_repeated', 0) + 1
+                self._gain_error[key, section] = err
+                direct = [res_g] if partner is None else [res_g[1 + m] for m in range(len(members))]
+                results = [(rf, d) if sign > 0 else (d, rb) for (rf, rb), d in zip(results, direct)]
+                total = res_g if partner is None else res_g[0]
+                rf_all, rb_all = (rf_all, total) if sign > 0 else (total, rb_all)
+                self.error_stats['gain_fallback'] = self.error_stats.get('gain_fallback', 0) + 1
 
             if self.verbose and self.world_rank == 0:
-                for m, ((sp, proc), (result_f, _)) in enumerate(zip(members, results)):
-                    print(f"      [{proc}{getattr(self, '_integrator_suffix', '')} r={r_index}] {sp}: FW={result_f}  BW_joint={res[2 + 2 * m]}"
-                          + (f"  BW_direct={direct[m]}" if direct is not None else ""))
+                for m, (sp, proc) in enumerate(members):
+                    print(f"      [{proc}{getattr(self, '_integrator_suffix', '')} r={r_index}] {sp}: FW_joint={res[1 + 2 * m]}  BW_joint={res[2 + 2 * m]}"
+                          + (f"  gain_own={direct[m]}" if direct is not None else ""))
 
             # ---- quality control ----
             # A point is neglected only when both directions vanish. FW alone can be
@@ -1501,7 +1568,7 @@ class BEST:
             zero_b = False
             if rel_b > 1.0:
                 if abs(rb_all.mean) + rb_all.sdev <= abs(rf_all.mean):
-                    # subdominant even at +1 sigma: gain -> 0, measured loss kept
+                    # subdominant even at +1 sigma: BW -> 0, the measured FW kept
                     zero_b = True
                     self.error_stats['bw_zeroed'] = self.error_stats.get('bw_zeroed', 0) + 1
                 else:
@@ -1543,6 +1610,7 @@ class BEST:
         """
         for s, func in self.species_mass_func.items():
             self.species_mass[s] = func(t)
+        self._rate_pass += 1
         species_rates = {}
         species_forward = {}
         species_backward = {}
@@ -1866,7 +1934,7 @@ class BEST:
             self.jacobian = species_J      # rows: target species' nodes; columns: all species' nodes
         # quality control: this pass's counts summed over the group leaders (a group's integration counts once), rel_err range over all
         es, lead = self.error_stats, self.sub_rank == 0
-        for k in ('dropped', 'neglected', 'bw_fallback', 'bw_zeroed', 'J_zeroed', 'J_kept'):
+        for k in ('dropped', 'neglected', 'gain_fallback', 'gain_repeated', 'bw_zeroed', 'J_zeroed', 'J_kept'):
             es[k] = qc0.get(k, 0) + self.world_comm.allreduce(es.get(k, 0) - qc0.get(k, 0) if lead else 0, op=MPI.SUM)
         re = es['rel_errs'] if lead else []
         es['rel_err_max'] = self.world_comm.allreduce(max(re, default=-np.inf), op=MPI.MAX)
@@ -2787,11 +2855,13 @@ class BEST:
                   f"{self.error_stats['dropped']}")
             print(f"    Vegas errors - Neglected: "
                   f"{self.error_stats['neglected']}")
+            print(f"    Vegas errors - Repeated: "
+                  f"{self.error_stats.get('gain_repeated', 0)}")
             if self.zero_mode:
                 print("    zero mode: " + ", ".join(f"{sp} {N:.3e}" for sp, N in self.zero_mode.items()))
             if self.verbose:
-                print(f"    BW fallback: {self.error_stats.get('bw_fallback', 0)}, "
-                      f"zeroed: {self.error_stats.get('bw_zeroed', 0)}")
+                print(f"    Gain fallback: {self.error_stats.get('gain_fallback', 0)}, "
+                      f"BW zeroed: {self.error_stats.get('bw_zeroed', 0)}")
                 if self.error_stats.get('rel_err_max', -np.inf) > -np.inf:
                     print(f"    Max rel_err: {self.error_stats['rel_err_max']:.3e}")
                     print(f"    Min rel_err: {self.error_stats['rel_err_min']:.3e}")
