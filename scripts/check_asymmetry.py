@@ -4,8 +4,8 @@ Check of the CP-asymmetry chain against an exact solution of the mode equations.
 Maxwell-Boltzmann statistics, N <-> Phi l with a prescribed thermal bath (HPW case
 D2, 0907.0205): N is evolved by the Vegas decay with 'exprb2' and the lepton
 asymmetry (kinetic equilibrium of the leptons) by exprb2_update from the integrated
-source and the f_l-weighted wash-out (the linearized formulation of the README's
-CP section). The
+source and the f_l-weighted wash-out (the linearized formulation of the CP
+section of README4AI.md). The
 reference solves the same equations without Monte Carlo and without a time
 stepper: in HPW's variables (y = p/T, constant in comoving momentum; E = sqrt(y^2 + z^2))
 every N mode obeys the scalar linear equation

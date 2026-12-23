@@ -54,22 +54,25 @@ Checked:
      |M|^2 /(64 pi^3 q g_l) int p e^{-p/T} dp over the sampled momenta in all three
      forms.
 
-Criteria. Two integrations of the same quantity on different samples agree to
-their Monte Carlo spread: the reference is run twice and the spread of the two
-runs, times K_SIGMA, bounds the difference between a paired form and the
-reference (the Jacobian is compared as J . f, since its rows are sums over the
-samples near a node). The second run traverses the grid in the opposite
-direction (the solver's alternating order), so that the two runs do not share
-the adaptation history of their integrator maps, which otherwise correlates
-their errors and understates the spread. A spread measured from two runs has one
-degree of freedom, so a single line of section 2 can exceed K_SIGMA times it by
-chance (up to about one in five when one node dominates both the difference and
-the spread); such a FAIL is repeated before it is read as a defect. On common
-samples the spread is zero
-and the quantities must agree to the rounding of a sum over the samples
-(ROUNDING). The solver averages the iterations of every integration with
-equal weights, so that the columns stay on common samples; Vegas'
-inverse-covariance weighting of the columns would not keep them there.
+Criteria. Two forms of the same quantity on different samples agree to their
+Monte Carlo error: each form is run twice, and the means of the two runs differ
+by at most K_SIGMA standard errors of that difference, the standard error taken
+from the spread of the two runs of each form (the Jacobian is compared as
+J . f, since its rows are sums over the samples near a node). The second run
+traverses the grid in the opposite direction (the solver's alternating order):
+the error of a pass at a node depends on that direction, by up to a factor of
+ten, through the adaptation history of the integrator maps. With each form run
+once in either direction the standard error is that of the difference of the
+means, whichever run carries the larger error. A spread of two runs has one
+degree of freedom at a node, so the difference and the standard error are
+compared as root mean squares over all nodes and quantities of a line, a
+quantity in units of its largest value; an outlier of one run then enters both
+alike. (Over 51 seeds the ratio of the two had a median between 0.9 and 1.1 on
+every line of section 2 and stayed below 2.4.) On common samples the quantities
+must agree to the rounding of a sum over the samples (ROUNDING). The solver
+averages the iterations of every integration with equal weights, so that the
+columns stay on common samples; Vegas' inverse-covariance weighting of the
+columns would not keep them there.
 
 Usage: python3 scripts/check_conjugate.py
 """
@@ -81,7 +84,7 @@ from besthep import BEST, exprb2_update, assemble_A_Gamma
 EPS = 1.0e-3                                   # CP asymmetry of the test model
 T = 1.0
 NEVAL, NITN = int(2e4), 2
-K_SIGMA = 3                                    # statistical margin on the measured Monte Carlo spread
+K_SIGMA = 3                                    # statistical margin on the measured Monte Carlo error
 ROUNDING = np.finfo(float).eps * NEVAL * NITN  # relative rounding of a sum over the samples
 W_DT = 0.05                                    # check 5: step in units of the wash-out time
 
@@ -152,27 +155,40 @@ def opposite_order(sol):
     sol.step_count = 1
     return sol
 
-def within(diff, spread):
-    """diff against K_SIGMA times the measured spread of two runs, or rounding on common samples."""
-    return diff <= K_SIGMA * spread + ROUNDING, f"diff {diff:.1e}, spread of two runs {spread:.1e}"
+def within(form, reference):
+    """Two runs of a form against two runs of the reference, a run being a list of quantities over the
+    nodes: the difference of the means of the two runs against K_SIGMA times its standard error from the
+    spreads of the two runs, both as the root mean square over the nodes and the quantities, a quantity
+    in units of its largest value; or rounding on common samples."""
+    rows = list(zip(*form, *reference))       # of every quantity: the two runs of the form, the two of the reference
+    scale = [max(np.max(np.abs(x)) for x in row) or 1.0 for row in rows]
+    def rms(arrays):
+        return np.sqrt(np.mean(np.concatenate([x / s for x, s in zip(arrays, scale)])**2))
+    diff = rms([(x1 + x2 - y1 - y2) / 2.0 for x1, x2, y1, y2 in rows])
+    error = rms([np.sqrt((x1 - x2)**2 + (y1 - y2)**2) / 2.0 for x1, x2, y1, y2 in rows])
+    return diff <= K_SIGMA * error + ROUNDING, f"means differ by {diff:.1e}, standard error {error:.1e}"
 
-def same_rates(s1, s2, r1, r2, procs1, procs2, J=False):
-    """Largest relative difference of rates (None: gain and loss only, for an
-    elastic process near equilibrium whose net is noise), gain, loss and the
-    ledgers summed over procs1 and over procs2, over the species of s1; with J,
-    also of the Jacobian applied to the distributions (J . f), returned separately."""
-    worst, worst_J = 0.0, 0.0
-    f_all = np.concatenate([s1.distributions_1d[sp_] for sp_ in s1.species_list])
-    for sp_ in s1.species_list:
-        if r1 is not None:
-            worst = max(worst, rel(r1[sp_], r2[sp_]))
-        worst = max(worst, rel(s1.gain_rates[sp_], s2.gain_rates[sp_]), rel(s1.loss_rates[sp_], s2.loss_rates[sp_]))
-        for group1, group2 in zip(procs1, procs2):
-            for ledger in ('gain_rates_by_process', 'loss_rates_by_process'):
-                worst = max(worst, rel(sum(getattr(s1, ledger)[p][sp_] for p in group1), sum(getattr(s2, ledger)[p][sp_] for p in group2)))
-        if J:
-            worst_J = max(worst_J, rel(s1.jacobian[sp_] @ f_all, s2.jacobian[sp_] @ f_all))
-    return (worst, worst_J) if J else worst
+def two_runs(make, processes, want_J=False):
+    """Two rate passes of the solver that make() builds, the second over the grid in the opposite
+    direction: [(solver, rates)]."""
+    runs = []
+    with quiet:
+        for sol in (make(), opposite_order(make())):
+            sol._want_jacobian = want_J
+            runs.append((sol, sol._compute_rates_vegas(processes, t=0.0)[0]))
+    return runs
+
+def quantities(runs, groups, net=True):
+    """Of every run the rates (net=False: left out, for an elastic process near equilibrium whose net
+    is noise), gain, loss and the ledgers summed over each group of processes, of every species."""
+    return [[q for sp_ in sol.species_list for q in ([rates[sp_]] if net else []) + [sol.gain_rates[sp_], sol.loss_rates[sp_]]
+             + [sum(getattr(sol, ledger)[p][sp_] for p in group) for group in groups for ledger in ('gain_rates_by_process', 'loss_rates_by_process')]]
+            for sol, rates in runs]
+
+def J_dot_f(runs):
+    """Of every run the Jacobian applied to the distributions, of every species."""
+    return [[sol.jacobian[sp_] @ np.concatenate([sol.distributions_1d[s_] for s_ in sol.species_list]) for sp_ in sol.species_list]
+            for sol, _ in runs]
 
 quiet = contextlib.redirect_stdout(io.StringIO())
 
@@ -228,25 +244,17 @@ except ValueError as e:
 
 # ---- 2. paired sets == T-symmetric reference --------------------------------------
 print("\n2. paired sets against the T-symmetric reference (all species evolving)")
-ref_rates = {}
+forms = {"CPT pair + remainder": ({}, ['decA', 'decB', 'risA', 'risB'], (('decA', 'risA'), ('decB', 'risB'))),
+         "effective pair": ({'effective': True}, ['decA', 'decB'], (('decA',), ('decB',)))}
+paired = {}
 for want_J in (False, True):
-    with quiet:
-        sp, se, sr, sr2 = build(paired=True), build(paired=True, effective=True), build(paired=False), opposite_order(build(paired=False))
-        for s_ in (sp, se, sr, sr2):
-            s_._want_jacobian = want_J
-        rp = sp._compute_rates_vegas(['decA', 'decB', 'risA', 'risB'], t=0.0)
-        re_ = se._compute_rates_vegas(['decA', 'decB'], t=0.0)
-        rr = sr._compute_rates_vegas(['tA', 'tB'], t=0.0)
-        rr2 = sr2._compute_rates_vegas(['tA', 'tB'], t=0.0)
-    ref_rates[want_J] = (sp, rp)
-    spread = same_rates(sr, sr2, rr[0], rr2[0], (('tA',), ('tB',)), (('tA',), ('tB',)), J=want_J)
-    for label, s_, r_, groups in (("CPT pair + remainder", sp, rp, (('decA', 'risA'), ('decB', 'risB'))), ("effective pair", se, re_, (('decA',), ('decB',)))):
-        diff = same_rates(s_, sr, r_[0], rr[0], groups, (('tA',), ('tB',)), J=want_J)
+    ref = two_runs(lambda: build(paired=False), ['tA', 'tB'], want_J)
+    for label, (kw, processes, groups) in forms.items():
+        form = paired[label, want_J] = two_runs(lambda: build(paired=True, **kw), processes, want_J)
+        check(f"{label}: rates, gain, loss, ledgers = reference{' (J pass)' if want_J else ''}",
+              *within(quantities(form, groups), quantities(ref, (('tA',), ('tB',)))))
         if want_J:
-            check(f"{label}: rates, gain, loss, ledgers = reference (J pass)", *within(diff[0], spread[0]))
-            check(f"{label}: J . f = reference", *within(diff[1], spread[1]))
-        else:
-            check(f"{label}: rates, gain, loss, ledgers = reference", *within(diff, spread))
+            check(f"{label}: J . f = reference", *within(J_dot_f(form), J_dot_f(ref)))
 
 print("   pair = the same two processes written unpaired with explicit reverse |M|^2 (eps = 0.5; gain, loss, ledgers, J . f)")
 big, small = functools.partial(scaled, c=1.5), functools.partial(scaled, c=0.5)
@@ -262,33 +270,25 @@ for inA, outA, inB, outB in legs:
             if own and inA != ['N'] and inA != ['Phi', 'l']:
                 continue
             ra, rb = (rev_a, rev_b) if own else (small, big)
-            with quiet:
-                solvers = [BEST(q_min=0.05, q_max=15.0, n_grid=10) for _ in range(3)]   # pair, unpaired, unpaired again
-                for s_ in solvers:
-                    s_.verbose = False
-                    species(s_)
-                    s_._want_jacobian = want_J
-                s1, s2, s3 = solvers
-                opposite_order(s3)
-                s1.add_process('A', inA, outA, big, neval=NEVAL, nitn=NITN, mesq_backward=ra if own else None)
-                s1.add_process('B', inB, outB, small, neval=NEVAL, nitn=NITN, mesq_backward=rb if own else None, cp_conjugate='A')
-                for s_ in (s2, s3):
-                    s_.add_process('A', inA, outA, big, neval=NEVAL, nitn=NITN, mesq_backward=ra)
-                    s_.add_process('B', inB, outB, small, neval=NEVAL, nitn=NITN, mesq_backward=rb)
-                for s_ in solvers:
-                    s_._compute_rates_vegas(['A', 'B'], t=0.0)
+            def make(paired):
+                sol = BEST(q_min=0.05, q_max=15.0, n_grid=10)
+                sol.verbose = False
+                species(sol)
+                explicit = own or not paired         # the pair takes its reverse from the partner unless it has its own
+                sol.add_process('A', inA, outA, big, neval=NEVAL, nitn=NITN, mesq_backward=ra if explicit else None)
+                sol.add_process('B', inB, outB, small, neval=NEVAL, nitn=NITN, mesq_backward=rb if explicit else None, cp_conjugate='A' if paired else None)
+                return sol
+            pair, unpaired = (two_runs(functools.partial(make, paired), ['A', 'B'], want_J) for paired in (True, False))
             label = f"{'+'.join(inA)} -> {'+'.join(outA)} | {'+'.join(inB)} -> {'+'.join(outB)}{', own reverse' if own else ''}"
-            groups = ((('A',), ('B',)), (('A',), ('B',)))
-            diff = same_rates(s1, s2, None, None, *groups, J=want_J)
-            spread = same_rates(s2, s3, None, None, *groups, J=want_J)
+            groups = (('A',), ('B',))
             if want_J:
-                check(f"{label}: J . f", *within(diff[1], spread[1]))
+                check(f"{label}: J . f", *within(J_dot_f(pair), J_dot_f(unpaired)))
             else:
-                check(f"{label}: gain, loss, ledgers", *within(diff, spread))
+                check(f"{label}: gain, loss, ledgers", *within(quantities(pair, groups, net=False), quantities(unpaired, groups, net=False)))
 
 # ---- 3. exact ratios within one pass ----------------------------------------------
 print("\n3. ratios within one pass (same samples): to rounding")
-sp = ref_rates[False][0]
+sp = paired["CPT pair + remainder", False][0][0]
 ratio = (1.0 + EPS) / (1.0 - EPS)
 def ratio_check(label, a, b, r):
     m = (a != 0.0) & (b != 0.0)
@@ -377,9 +377,10 @@ with quiet:
     sp.compute_rates(active)
     fn = os.path.join(tempfile.mkdtemp(), 'pair.pkl')
     sp.save_checkpoint(fn)
-    rp2 = sp.compute_rates(active)            # a second pass: the same integrator maps as the checkpoint's
-    sq, sq2 = BEST(q_min=0.02, q_max=20.0, n_grid=24), BEST(q_min=0.02, q_max=20.0, n_grid=24)
-    sq.verbose = sq2.verbose = False
+    two_passes = lambda sol: [sol.compute_rates(active), opposite_order(sol).compute_rates(active)]
+    rp = two_passes(sp)                       # two further passes: from the integrator maps of the checkpoint
+    sq = BEST(q_min=0.02, q_max=20.0, n_grid=24)
+    sq.verbose = False
 try:
     with quiet:
         sq.load_checkpoint(fn, matrix_elements_squared={'decA': MA, 'decB': MB, 'risA': (zero, remA), 'risB': (zero, remB), 'risC': zero})
@@ -389,16 +390,13 @@ except ValueError as e:
 with quiet:
     restore = {'decA': MA, 'decB': MB, 'risA': (zero, remA), 'risB': (zero, remB), 'risC': (zero, sp.process_configs['risC']['mesq_backward'])}
     sq.load_checkpoint(fn, matrix_elements_squared=restore)
-    sq2.load_checkpoint(fn, matrix_elements_squared=restore)
-    rq, rq2 = sq.compute_rates(active), opposite_order(sq2).compute_rates(active)
+    rq = two_passes(sq)
 c = sq.process_configs
 check("pair links, reverse |M|^2 and antiparticles restored",
       c['decA']['cp_conjugate'] == 'decB' and c['decB']['cp_conjugate'] == 'decA' and c['risA']['mesq_backward'] is remA
       and c['risB']['mesq_backward'] is remB and c['risA']['matrix_element_squared'] is zero
       and sq.species_antiparticle == sp.species_antiparticle)
-# the restored run and the second pass start from the same adapted maps; two restores give the spread
-check("rates after the restore = a further pass of the original", *within(max(rel(rp2[s_], rq[s_]) for s_ in sp.species_list),
-                                                                       max(rel(rq[s_], rq2[s_]) for s_ in sp.species_list)))
+check("rates after the restore = further passes of the original", *within(*([[r[s_] for s_ in sp.species_list] for r in runs] for runs in (rq, rp))))
 try:
     with quiet:
         BEST(q_min=0.02, q_max=20.0, n_grid=24).load_checkpoint(fn, matrix_elements_squared={'decA': (MA, M0), 'decB': MB, 'risA': (zero, remA), 'risB': (zero, remB), 'risC': (zero, M0)})
@@ -415,19 +413,17 @@ with quiet:
     sf.compute_rates(['decA', 'decB', 'risA', 'risB'])
     opposite_order(sf2).compute_rates(['decA', 'decB', 'risA', 'risB'])
 check("partner's species get nothing", np.all(r1['Phibar'] == 0.0) and np.all(r1['lbar'] == 0.0))
-def ledger_diff(a, b):
-    return max(max(rel(a.gain_rates_by_process['decA'][s_], b.gain_rates_by_process['decA'][s_]),
-                   rel(a.loss_rates_by_process['decA'][s_], b.loss_rates_by_process['decA'][s_])) for s_ in ('N', 'Phi', 'l'))
-check("N, Phi, l get decA's ledger of the full run", *within(ledger_diff(sp, sf), max(ledger_diff(sp, sp2), ledger_diff(sf, sf2))))
-with quiet:
-    r = sp.r_grids['N'][12]
-    one = sp.compute_collision_rate(r, 'N', ['decA'])
-    both = sp.compute_collision_rate(r, 'N', ['decA', 'decB'])
-    again = [sp.compute_collision_rate(r, 'N', ['decA']) for _ in range(4)]   # one node: the spread needs a few draws
-diff = max(rel(one[k][:3], both[k][:3]) for k in one)
-spread = max(rel(a[k][:3], b[k][:3]) for a in again for b in again for k in one)
-check("compute_collision_rate books each (species, process) once",
-      set(one) == set(both) == {('N', 'decA'), ('N', 'decB')} and within(diff, spread)[0], within(diff, spread)[1])
+def ledger(sol):
+    return [getattr(sol, name)['decA'][s_] for s_ in ('N', 'Phi', 'l') for name in ('gain_rates_by_process', 'loss_rates_by_process')]
+check("N, Phi, l get decA's ledger of the full run", *within([ledger(sp), ledger(sp2)], [ledger(sf), ledger(sf2)]))
+with quiet:                                   # every node of N twice, with one member active and with both
+    one, both = ([[sp.compute_collision_rate(r, 'N', active) for r in sp.r_grids['N']] for _ in range(2)] for active in (['decA'], ['decA', 'decB']))
+booked = [('N', 'decA'), ('N', 'decB')]
+def over_nodes(draws):
+    """Net, forward and backward of each (species, process) over the nodes, of every draw."""
+    return [[np.array([at_node[key][j] for at_node in draw]) for key in booked for j in range(3)] for draw in draws]
+ok, note = within(over_nodes(both), over_nodes(one))
+check("compute_collision_rate books each (species, process) once", all(set(at_node) == set(booked) for draw in one + both for at_node in draw) and ok, note)
 try:
     with quiet:
         sp.set_mass_func('l', lambda t: 0.2 + 0.1 * t)

@@ -38,6 +38,15 @@ Usage:
     solver.add_process('dl2', ['Phi', 'l'], ['Phibar', 'lbar'], M2, mesq_backward=M2_rev)
         # the reverse |M|^2 given (a process whose reverse is its own CP conjugate)
 
+    # Flavors in coherence: a species carried as its density matrix, solver.density[species][node, i, j]
+    solver.initialize_multiplet('psi', rho_0, stat='fermion', mass=1.0)     # rho_0(q): hermitian N x N
+    solver.set_hamiltonian('psi', H)                # H(solver) -> H[node, i, j]: d rho/dt = -i [H, rho]
+    solver.add_process('dec', ['psi'], ['phi', 'chi'], K, flavor=[T_1, T_2])
+        # the amplitude has one flavor index per leg, M[i_1, ..., i_n](p) = sum_k T_k[i_1, ..., i_n] A_k(p);
+        # K(momenta)[k, l] = A_k^* A_l summed over the internal states. Collision term of a species:
+        # (1/2) {Pi+, 1 + eta rho} - (1/2) {Pi-, rho}, with the matrices Pi+- from the other legs. With
+        # one flavor, or flavors that do not mix, it is the term without flavors. Steps: 'exprb', 'exprb_full'.
+
 Time-stepping methods (evolve_step, method=...):
     'euler' : explicit log-space Euler.
     'heun'  : explicit 2-stage predictor-corrector (2 Vegas passes/step).
@@ -71,8 +80,9 @@ Time-stepping methods (evolve_step, method=...):
               collision operator over all species and processes, accumulated
               on the Vegas samples. No splitting, no diagonal approximation:
               the conserved directions are carried, so a bath that a slow
-              process feeds or drains follows the exchange. One extra rate
-              pass per step. Usable while dt * lambda_noise << 1 (the Jacobian
+              process feeds or drains follows the exchange. One rate pass per
+              step, in which every integration draws one more set of samples
+              for the Jacobian. Usable while dt * lambda_noise << 1 (the Jacobian
               is a Monte Carlo estimate; see 'max Re(dt J)' under verbose).
 """
 import numpy as np
@@ -95,6 +105,10 @@ import warnings
 # (A = gain/(1 - f) amplifies the rounding of 1 - f by 1e8).
 F_FERMION_MAX = 1.0 - 1e-8
 
+# Smallest occupation a rate is divided by: the relative change |df|/f of the step control and of
+# the logarithmic updates counts a node below it as holding this much.
+F_CHANGE_FLOOR = 1e-30
+
 
 def grid_weights(q):
     """Weights w with sum(w y) = int y dq over the grid q: Simpson's rule in ln q on a
@@ -109,7 +123,8 @@ def grid_weights(q):
     h = np.diff(lq).mean()
     m = n if n % 2 == 0 else n - 3                   # Simpson over the first m intervals ...
     w = np.zeros_like(q)
-    w[:m + 1] = h / 3.0; w[1:m:2] *= 4.0; w[2:m:2] *= 2.0
+    if m > 0:
+        w[:m + 1] = h / 3.0; w[1:m:2] *= 4.0; w[2:m:2] *= 2.0
     if m < n:                                        # ... the 3/8 rule over the last three
         w[m:] += 3.0 * h / 8.0 * np.array([1.0, 3.0, 3.0, 1.0])
     return w * q                                     # d q = q d ln q
@@ -145,8 +160,7 @@ class ExtrapolatingInterp:
         #   boson:  f = 1/(exp(y) - 1)
         #   fermion: f = 1/(exp(y) + 1)
         #   MB:     f = exp(-y)
-        f_safe = np.clip(f, 1e-300, F_FERMION_MAX if self.eta < 0.0 else np.inf)
-        y = np.log(1.0 / f_safe + self.eta)
+        y = self._y_from_f(f)                            # y[node]; of a density matrix y[node, coordinate]
 
         # Low-p fit
         n_low = max(10, len(r_grid) // 10)
@@ -156,9 +170,9 @@ class ExtrapolatingInterp:
         n_high = n_low
         Ew, yw = E_grid[-n_high:], y[-n_high:]
         dE = Ew[None, :] - Ew[:, None]; dy = yw[None, :] - yw[:, None]
-        s = dy[dE > 0] / dE[dE > 0]
-        self.b_high = np.median(s)
-        self.a_high = np.median(yw - self.b_high * Ew)
+        s = (dy[dE > 0].T / dE[dE > 0]).T
+        self.b_high = np.median(s, axis=0)
+        self.a_high = np.median(yw - np.multiply.outer(Ew, self.b_high), axis=0)
 
         # interpolate on the same axis as the grid scale (auto-detected):
         # log-spaced grid -> log(r) axis; linear grid -> r axis (unchanged).
@@ -170,6 +184,11 @@ class ExtrapolatingInterp:
 
         self.q_min = r_grid[0]
         self.q_max = r_grid[-1]
+
+    def _y_from_f(self, f):
+        f_safe = np.clip(f, 1e-300, F_FERMION_MAX if self.eta < 0.0 else np.inf)
+        return np.log(1.0 / f_safe + self.eta)
+
     def _y_interp(self, xq):
         # Monotone (shape-preserving) cubic in y: a plain cubic spline rings
         # across populated<->floored boundaries (the ~690 jump in y) and
@@ -231,18 +250,79 @@ class ExtrapolatingInterp:
 
 
 # ======================================================================
+# Density matrices (species with flavors in coherence)
+# ======================================================================
+def _hermitian_basis(n):
+    """Orthonormal basis B_a of the hermitian n x n matrices, Tr[B_a B_b] = delta_ab. A density matrix is
+    carried as its n^2 real coordinates x_a = Tr[B_a rho], rho = sum_a x_a B_a, so it is hermitian by
+    construction; the Frobenius norm of rho is the Euclidean norm of x. One flavor: the number itself."""
+    B = []
+    for i in range(n):
+        B.append(np.zeros((n, n), complex)); B[-1][i, i] = 1.0
+        for j in range(i + 1, n):
+            B.append(np.zeros((n, n), complex)); B[-1][i, j] = B[-1][j, i] = np.sqrt(0.5)
+            B.append(np.zeros((n, n), complex)); B[-1][i, j], B[-1][j, i] = -1j * np.sqrt(0.5), 1j * np.sqrt(0.5)
+    return np.array(B)
+
+
+def _coordinates(B, rho):
+    """x_a = Tr[B_a rho] of the matrices rho[..., i, j]."""
+    return np.einsum('aij,...ji->...a', B, rho).real
+
+
+def _matrices(B, x):
+    """rho[..., i, j] = sum_a x[..., a] B_a."""
+    return np.einsum('...a,aij->...ij', x, B)
+
+
+def _power(rho, p):
+    """rho^p of hermitian matrices rho[..., i, j], on the directions they hold: an eigenvalue that is not above zero
+    gives zero, also for a negative power."""
+    f, U = np.linalg.eigh(rho)
+    return (U * np.power(f, p, out=np.zeros_like(f), where=f > 0.0)[..., None, :]) @ U.conj().swapaxes(-1, -2)
+
+
+def _generator(B, K):
+    """L[..., a, b] of the map rho -> -K rho - rho K^dagger in the coordinates, d x_a / dt = sum_b L[a, b] x_b, for
+    the matrices K[..., i, j]. K = i H: the turn by a Hamiltonian, -i [H, rho]."""
+    return _coordinates(B, -(K[..., None, :, :] @ B) - (B @ K.conj().swapaxes(-1, -2)[..., None, :, :])).swapaxes(-1, -2)
+
+
+class MatrixInterp(ExtrapolatingInterp):
+    """ExtrapolatingInterp of a density matrix rho(q)[i, j]: the same interpolation and extrapolation, of the matrix
+    function Y = log(rho^-1 + eta) in each of its real coordinates. rho = (exp(Y) - eta)^-1 is then hermitian, and
+    for a fermion or a Maxwell-Boltzmann species positive (below 1 for the fermion) for whatever Y the interpolation
+    returns. Called with an array of momenta it returns rho[sample, i, j]. One flavor: the scalar interpolation."""
+    def __init__(self, r_grid, rho, **species):
+        self._basis = _hermitian_basis(rho.shape[-1])
+        super().__init__(r_grid, rho, **species)
+
+    def _y_from_f(self, rho):
+        f, U = np.linalg.eigh(rho)                                # the scalar transformation on the eigenvalues
+        return _coordinates(self._basis, (U * super()._y_from_f(f)[:, None, :]) @ U.conj().swapaxes(-1, -2))
+
+    def __call__(self, p):
+        p = np.atleast_1d(np.asarray(p, dtype=float))
+        E = self._energy(p)[:, None]
+        y = np.where((p < self.q_min)[:, None], self.a_low + self.b_low * E,
+                     np.where((p > self.q_max)[:, None], self.a_high + self.b_high * E, self._y_interp(self._xq(p))))
+        w, U = np.linalg.eigh(_matrices(self._basis, y))
+        return (U * self._f_from_y(w)[:, None, :]) @ U.conj().swapaxes(-1, -2)
+
+
+# ======================================================================
 # Time integration helpers
 # ======================================================================
 def euler_update(f, rates, dt):
-    f_safe = np.maximum(f, 1e-30)
+    f_safe = np.maximum(f, F_CHANGE_FLOOR)
     log_f = np.log(f_safe)
     log_f += dt * rates / f_safe
     return np.exp(log_f)
 
 
 def heun_update(f_orig, k1, k2, dt, f_pred=None):
-    f0 = np.maximum(f_orig, 1e-30)
-    fp = np.maximum(f_pred, 1e-30) if f_pred is not None else f0
+    f0 = np.maximum(f_orig, F_CHANGE_FLOOR)
+    fp = np.maximum(f_pred, F_CHANGE_FLOOR) if f_pred is not None else f0
     log_f = np.log(f0)
     log_f += dt * 0.5 * (k1 / f0 + k2 / fp)
     return np.exp(log_f)
@@ -341,8 +421,10 @@ def assemble_A_Gamma(f, gain, loss, stat):
     eta = +1 boson, -1 fermion, 0 Maxwell-Boltzmann. gain, loss are clipped to
     >= 0 against MC-noise excursions (the true integrands are positive); this only
     enforces the known sign of the rates and guarantees A >= 0 (hence positivity).
-    By construction A - Gamma*f == gain - loss == net rate; evolve_step asserts
-    this equals k1 to catch any per-slot mis-assignment upstream."""
+    For gain, loss >= 0, A - Gamma*f == gain - loss == net rate; evolve_step checks
+    this against the rate of every exponential step it makes of A and Gamma (its
+    assemble), which catches a negative gain or loss and any per-slot mis-assignment
+    upstream."""
     eta = 1.0 if stat == 'boson' else (-1.0 if stat == 'fermion' else 0.0)
     gain = np.maximum(np.asarray(gain, float), 0.0)
     loss = np.maximum(np.asarray(loss, float), 0.0)
@@ -488,9 +570,12 @@ class BEST:
         self.process_configs = {}
         self.custom_terms = {}           # {name: (func, jacobian)}, see add_custom_term
         self.step_hook = lambda solver: None   # called at the start of every step
-        self.jacobian = None             # exprb_full: the Jacobian of its last step's initial state (rows: species' nodes, columns: all species' nodes in species_list order)
+        self.jacobian = None             # exprb_full: the Jacobian of its last step's initial state (rows: species' nodes, columns: all species' nodes in species_list order,
+                                         # then those of the species with flavors, a node's real coordinates together; for these the collision term alone)
         self._empty_species = set()      # species initialized at the floor: seeded at the first step
         self.zero_mode = {}              # {massive boson: comoving number of its zero mode, p < q_min}
+        self.density = {}                # {species with flavors: its density matrix rho[node, i, j]}, see initialize_multiplet
+        self.hamiltonian = {}            # {species with flavors: (func, jacobian)}, see set_hamiltonian
         self._zero_mode_terms = []            # the zero-mode terms of the last rate pass (see _zero_mode_rates)
         self._legs_at_rest = ()               # a zero-mode term integrated by the Monte Carlo (_zero_mode_sampled): its legs frozen at rest,
         self._rest_scale = (1.0, 1.0)         # and their weights in the forward and in the reverse direction
@@ -543,7 +628,7 @@ class BEST:
     # ------------------------------------------------------------------
     def add_process(self, name, input_species, output_species, matrix_element_squared,
                     neval=100000, nitn=2, alpha=0.5, symmetry_factor='auto',
-                    mesq_backward=None, cp_conjugate=None):
+                    mesq_backward=None, cp_conjugate=None, flavor=None):
         """Register a process.
 
         matrix_element_squared(momenta): the bare |M|^2 with the couplings inside,
@@ -587,6 +672,20 @@ class BEST:
         sum vanishes (a subtracted remainder) are registered unpaired. A paired
         process that is active without its partner is still integrated with the
         partner's columns; only the booking of the partner is suppressed.
+
+        flavor=[T_1, ..., T_K]: the process has legs with flavors in coherence (initialize_multiplet). Its amplitude
+        carries one flavor index per leg, M[i_1, ..., i_n](p) = sum_k T_k[i_1, ..., i_n] A_k(p), in the order
+        input + output; T_k has one axis per leg, of the length of its number of flavors (1 for a species without).
+        matrix_element_squared(momenta) then returns K[k, l] = sum over the internal states of A_k^* A_l, of shape
+        (K, K, batch) (one T: the |M|^2 above, of shape (batch,)). The amplitude must have the exchange
+        symmetry of its identical legs, in the flavor indices and the momenta together.
+        The reverse direction enters by the hermitian conjugate of its amplitude, in the same order of the legs:
+        the forward amplitude itself at Born level, the default. mesq_backward(momenta) returns its K for the same
+        T_k (hermitian conjugate of the reverse amplitude = sum_k T_k B_k(p), K[k, l] = sum B_k^* B_l); else, with a
+        CP conjugate, its T_k and K are the complex conjugates of the conjugate's (CPT; flavor i of an antiparticle
+        is the CPT conjugate of flavor i of the particle). The members of a CP-conjugate pair both have flavor,
+        with the same numbers of flavors slot by slot. A leg that can be at rest in its zero mode (a massive boson,
+        without flavors) gives the process its zero-mode terms as it does without flavor (_flavor_term).
         """
         from math import factorial
         if symmetry_factor == 'auto':
@@ -600,6 +699,7 @@ class BEST:
             'matrix_element_squared': matrix_element_squared,
             'mesq_backward': mesq_backward,
             'cp_conjugate': None,
+            'flavor': None if flavor is None else np.asarray(flavor, complex),
             'symmetry_factor': float(symmetry_factor),
             'n_in': len(input_species),
             'n_out': len(output_species),
@@ -641,6 +741,9 @@ class BEST:
         if (a['mesq_backward'] is None) != (b['mesq_backward'] is None):
             raise ValueError(f"{name}, {conjugate}: a CP-conjugate pair gives its reverse |M|^2 for both members "
                              "or for neither (without it, each one's reverse is the other's forward |M|^2)")
+        if np.shape(a['flavor'])[1:] != np.shape(b['flavor'])[1:]:
+            raise ValueError(f"{name}, {conjugate}: a CP-conjugate pair has flavor for both members, with the same "
+                             "numbers of flavors slot by slot, or for neither")
         if b['cp_conjugate'] not in (None, name):
             raise ValueError(f"{conjugate} is already the CP conjugate of {b['cp_conjugate']}")
         if any(a[k] != b[k] for k in ('neval', 'nitn', 'alpha')):
@@ -655,6 +758,7 @@ class BEST:
                         and self.species_config[x] == self.species_config[y]
                         and self.species_dof[x] == self.species_dof[y]
                         and np.array_equal(self.r_grids[x], self.r_grids[y])
+                        and np.shape(self.density.get(x)) == np.shape(self.density.get(y))
                         for x, y in zip(legs_a, legs_b))
                 # identical particles in the same slots (the partner's species at a slot
                 # is booked with the multiplicity of ours)
@@ -662,7 +766,7 @@ class BEST:
                         for i in range(len(legs_a)) for j in range(i)))
         if not same:
             raise ValueError(f"{name} and {conjugate}: CP-conjugate processes must have the same legs slot by slot "
-                             "(species of the same mass, statistics, dof and grid, identical particles in the same slots)")
+                             "(species of the same mass, statistics, dof, grid and flavors, identical particles in the same slots)")
         for x, y in zip(legs_a, legs_b):
             if self.species_antiparticle.get(x, y) != y or self.species_antiparticle.get(y, x) != x:
                 raise ValueError(f"{name} and {conjugate}: {y} is not the antiparticle of {x} "
@@ -682,11 +786,19 @@ class BEST:
 
         func(solver) -> {species: (gain, loss)}: the two terms of C = gain - loss
         on that species' grid, evaluated at solver.distributions_1d (both are
-        rates, loss proportional to f). It takes part in every rate pass, in the
+        rates >= 0, loss proportional to f; the exponential steppers stop on a
+        negative one, euler and heun use gain - loss). It takes part in every rate pass, in the
         exponential steppers (A = gain/(1 + eta f), Gamma = loss/f) and in the
         seeding of empty species, like a process.
         jacobian(solver) -> {species: {species2: matrix}} with d C_species / d f_species2;
         without it the full-Jacobian step uses the diagonal of assemble_A_Gamma, -loss/f + eta gain/(1 + eta f).
+        For a species with flavors the pair is the potentials (Pi+, Pi-) of the term, hermitian
+        matrices [node, i, j]: C = {Pi+, 1 + eta rho}/2 - {Pi-, rho}/2, with one flavor
+        gain/(1 + eta f) and loss/f. (The rates themselves cannot be divided by rho as loss is
+        by f: for a rho with nearly empty directions the quotient is lost to rounding.) Its rows
+        and columns of a Jacobian are the coordinates of the density matrix, node by node;
+        without a Jacobian the step uses the node's own block, rho -> -K rho - rho K^dagger with
+        K = (Pi- - eta Pi+)/2.
         """
         self.custom_terms[name] = (func, jacobian)
         if self.world_rank == 0:
@@ -754,11 +866,11 @@ class BEST:
         self.species_dof[species] = dof
         self.species_config[species] = stat
         self.species_mass[species] = mass
-        self.species_list = list(self.species_config.keys())
+        self.species_list = [s for s in self.species_config if s not in self.density]
 
         if grid == 'log':
-            self.r_grids[species] = np.logspace(
-                np.log10(self.q_min), np.log10(self.q_max), self.n_grid)
+            self.r_grids[species] = np.geomspace(
+                self.q_min, self.q_max, self.n_grid)
         else:
             self.r_grids[species] = np.linspace(
                 self.q_min, self.q_max, self.n_grid)
@@ -795,6 +907,46 @@ class BEST:
                       f"are arbitrarily stiff. A thermal mass, m proportional to 1/a, caps it.",
                       flush=True)
 
+    def initialize_multiplet(self, species, init_func, grid='log', stat='fermion', mass=0.0, dof=None, antiparticle=None):
+        """Initialize a species with flavors in coherence. init_func(q) returns its density matrix
+        rho[i, j] = <a_j^dagger a_i> at the comoving momentum q: hermitian, its eigenvalues the occupations of the
+        flavor states that diagonalize it (the diagonal alone: flavors without coherence). The number of flavors
+        is the size of that matrix. The flavors share mass, statistics and dof (the internal states of one flavor);
+        their splitting enters through set_hamiltonian. The species evolves by the collision terms of the processes
+        registered with flavor and by its Hamiltonian, with method='exprb' (see _step_multiplets) or 'exprb_full'
+        (_multiplet_rates); it has no zero mode.
+        An all-zero density matrix is seeded from its production at the first evolve_step."""
+        if antiparticle is not None:
+            self._declare_antiparticle(species, antiparticle)
+        self.species_dof = getattr(self, 'species_dof', {})
+        self.species_dof[species] = (2 if stat == 'fermion' else 1) if dof is None else dof
+        self.species_config[species], self.species_mass[species] = stat, mass
+        self.r_grids[species] = (np.geomspace(self.q_min, self.q_max, self.n_grid) if grid == 'log'
+                                 else np.linspace(self.q_min, self.q_max, self.n_grid))
+        rho = np.array([init_func(q) for q in self.r_grids[species]], complex)
+        basis = _hermitian_basis(rho.shape[-1])
+        self.density[species] = _matrices(basis, _coordinates(basis, rho))       # the hermitian part
+        self._empty_species.discard(species)
+        if np.abs(rho).max() <= self.f_floor:
+            self._empty_species.add(species)
+        self.species_list = [s for s in self.species_config if s not in self.density]
+        self.interpolators[species] = MatrixInterp(self.r_grids[species], self.density[species], mass=mass, stat=stat,
+                                                   a=self.scale_factor(self.current_time))
+        if self.world_rank == 0:
+            q = self.r_grids[species]
+            n = (grid_weights(q) * q**2) @ np.trace(self.density[species], axis1=1, axis2=2).real * self.species_dof[species] / (2 * np.pi**2)
+            print(f"Initialized {species} ({stat}, {rho.shape[-1]} flavors, m={mass}, grid={grid}): n = {n:.3e}")
+
+    def set_hamiltonian(self, species, func, jacobian=None):
+        """The Hamiltonian of a species with flavors: func(solver) -> H[node, i, j], hermitian, in units of 1/time
+        of the solver, on the species' grid. It enters as d rho / dt = -i [H, rho] and is evaluated at the start of
+        every step (a part proportional to the unit matrix drops out).
+        jacobian(solver) -> {species2: dH[node, i, j, k]}, for a Hamiltonian that depends on the state: its derivative
+        with respect to the k-th state variable of species2 -- f at the k-th node, or with flavors the coordinate a
+        of rho at the node n, k = n N^2 + a (Tr[B_a rho], B = _hermitian_basis(N)). exprb_full then takes
+        -i [dH, rho] into its Jacobian; without it, and in exprb, the Hamiltonian is frozen over a step."""
+        self.hamiltonian[species] = (func, jacobian)
+
     def get_f(self, r, species):
         if species not in self.interpolators:
             return 0.0
@@ -816,7 +968,7 @@ class BEST:
             n_integrate = config['n_in'] + config['n_out'] - 2 - len(self._legs_at_rest)   # legs at rest are not integrated
             # Rotational symmetry about the target axis: the azimuth of the
             # first integrated leg is fixed at 0 (its 2*pi is folded into the
-            # Jacobian), so the domain has 3*n_integrate - 1 dimensions.
+            # Jacobian), so the domain has 3*n_integrate - 2 dimensions.
             # Three legs in total (decays, inverse decays): energy conservation
             # fixes the angle of the single sampled leg, leaving one dimension,
             # the log of its energy (see collision_integrand_batch).
@@ -916,7 +1068,7 @@ class BEST:
     # Batch collision integrand (core)
     # ------------------------------------------------------------------
     def collision_integrand_batch(self, process_name, target_species,
-                                  q1_mag, mode='net', t=0.0):
+                                  q1_mag, mode='net', t=0.0, samples=None):
         config = self.process_configs[process_name]
         input_species = config['input']
         output_species = config['output']
@@ -936,6 +1088,11 @@ class BEST:
         matrix_element_squared = config['matrix_element_squared']
         matrix_element_squared_bwd = self._reverse_matrix_element(process_name)
         symmetry_factor = config['symmetry_factor']
+        flavor = config['flavor']
+        n_flavors = tuple(self.density[s].shape[-1] if s in self.density else 1 for s in all_species)
+        if flavor.shape[1:] != n_flavors if flavor is not None else any(s in self.density for s in all_species):
+            raise ValueError(f"{process_name}: its legs have {n_flavors} flavors; register the process with the flavor "
+                             "tensors of its amplitude, one axis of that length per leg (add_process(..., flavor=))")
         # CP-conjugate partner: the same legs slot by slot, evaluated on the same
         # samples with its own forward and reverse |M|^2 (by default our reverse and
         # forward ones, CPT)
@@ -1024,6 +1181,131 @@ class BEST:
 
         eta = np.array([1.0 if st == 'boson' else (-1.0 if st == 'fermion' else 0.0) for st in stats])
 
+        def _flavor_pack(momenta, q_legs, measure, bad, wgt=None):
+            """The columns of a process with flavors (add_process(..., flavor=)). Leg k enters a direction with the
+            matrix X_k = rho_k where the direction consumes it and 1 + eta_k rho_k where it produces it (1 x 1 for a
+            species without flavors). The bilinear of the amplitude, conj(M[i]) M[j] summed over the internal
+            states, contracted with the X of every leg but the observed one -- X[i, j] of a leg across from it,
+            X[j, i] of a leg on its side --, is the potential P[i_t, j_t] of that direction: a positive matrix in the
+            flavors of the observed leg for every sample. The rate of the observed species in the direction is
+            Tr[P X_t], the columns of _pack; its density matrix evolves by the two potentials themselves
+            (_step_multiplets), whose coordinates follow in the columns, forward then reverse, on the same samples.
+            Observed on the output side the bilinear is the conjugate one, M[i] conj(M[j]). Each direction has its
+            own amplitude (see add_process), and a CP-conjugate partner its own legs on the same samples: the
+            layout of _pack, then the potentials of ours and of the partner's species.
+            In the mode 'jacobian' it returns, as _pack does, the rows of the Jacobian of exprb_full: the sums over
+            the samples, with their weights wgt, of the derivatives of the collision term of the observed leg and the
+            sums of their squares. The collision term is {P, X_t}/2 of the direction that produces the leg less that
+            of the one that consumes it; its coordinate a (_hermitian_basis; the net rate without flavors) is
+            Re Tr[B_a P X_t], and the derivative with respect to the coordinate c of the matrix of a leg follows from
+            dX_t = B_c or eta B_c for the observed leg itself, at its node, and for another leg m from
+            dP = sum W[i_m, j_m] dX_m[i_m, j_m], W the potential with that leg left open, at the two nodes around its
+            momentum (_node_weights).
+            A leg at rest in its zero mode (a zero-mode term, _zero_mode_sampled) enters as the unit, without
+            statistics and without columns; the weights of the legs at rest multiply the two directions outside,
+            and in the mode 'jacobian' here. A zero-mode term that is not sampled calls it at its own samples
+            (_flavor_sums): the nodes of a quadrature, or the one momentum of a line, where the observed leg has its
+            momentum in q_legs as well and its derivative goes to the two nodes around it."""
+            if mode not in ('joint', 'forward', 'backward', 'jacobian'):
+                raise NotImplementedError(f"{process_name}: mode '{mode}' with flavor")
+            weight = g_factor * symmetry_factor * measure / (2.0 * E_t)
+            weight[bad] = 0.0
+            if want_J:
+                weight = _flush(weight * wgt)
+            built = {}
+
+            def bilinear(cfg, entry):                  # K[k, l, sample] of an amplitude at these momenta, evaluated once
+                if id(cfg[entry]) not in built:
+                    built[id(cfg[entry])] = np.where(bad, 0.0, np.asarray(cfg[entry](momenta), complex).reshape(
+                        len(cfg['flavor']), len(cfg['flavor']), -1))                         # may be nan off shell
+                return built[id(cfg[entry])]
+
+            def amplitude(cfg, reverse):
+                """(T, K) of a direction of a process (see add_process)."""
+                if reverse and cfg['mesq_backward'] is not None:
+                    return cfg['flavor'], bilinear(cfg, 'mesq_backward')
+                if reverse and cfg['cp_conjugate'] is not None:
+                    cp = self.process_configs[cfg['cp_conjugate']]
+                    return cp['flavor'].conj(), bilinear(cp, 'matrix_element_squared').conj()
+                return cfg['flavor'], bilinear(cfg, 'matrix_element_squared')
+
+            def potential(X, T, K, free=None):
+                """P[sample, i_t, j_t]; with the leg free left open, W[sample, i_t, j_t, i_free, j_free]."""
+                if target_idx >= n_in:
+                    T, K = T.conj(), K.conj()
+                n_T = len(T)
+                last = [target_idx] if free is None else [target_idx, free]        # the legs not contracted, moved to the end
+                shape = tuple(T.shape[1 + k] for k in last)
+                T_t = np.moveaxis(T, [1 + k for k in last], range(-len(last), 0)).reshape((n_T, -1) + shape)    # [k, the other legs, i_t]
+                R = np.broadcast_to(T[:, None], (n_T, measure.size) + T.shape[1:])                # [l, sample, j_1 .. j_n]
+                for m in range(n_total):
+                    if m not in last:                              # j_m -> i_m through the leg's matrix
+                        Y = X[m] if (m < n_in) != (target_idx < n_in) else X[m].swapaxes(1, 2)
+                        R = np.moveaxis(np.einsum('bij,lb...j->lb...i', Y, np.moveaxis(R, 2 + m, -1)), -1, 2 + m)
+                R = np.moveaxis(R, [2 + k for k in last], range(-len(last), 0)).reshape((n_T, measure.size, -1) + shape)
+                if free is None:
+                    return weight[:, None, None] * np.einsum('klb,kri,lbrj->bij', K, T_t.conj(), R)
+                return weight[:, None, None, None, None] * np.einsum('klb,krim,lbrjn->bijmn', K, T_t.conj(), R)
+
+            def response(X, T, K, m, basis):
+                """d Tr[B_a P X_t] / d(coordinate c of the matrix of leg m), [sample, a, c], of a direction."""
+                if m == target_idx:
+                    D = np.einsum('bij,cjk->bikc', potential(X, T, K), basis[m])
+                else:
+                    dY = basis[m] if (m < n_in) != (target_idx < n_in) else basis[m].swapaxes(1, 2)
+                    D = np.einsum('bijmn,cmn,bjk->bikc', potential(X, T, K, m), dY, X[target_idx])
+                return np.einsum('aki,bikc->bac', basis[target_idx], D).real
+
+            def node_sums(dC, legs):
+                """The sums over the samples of dC[leg][sample, a, c] and of its squares in the columns of the Jacobian:
+                the observed leg's own node, the two nodes around the momentum of another leg with the weights of
+                _node_weights. A prescribed species has no columns (_add_J), nor has a leg at rest."""
+                acc = np.zeros((2, dC[target_idx].shape[1], n_cols))
+                rows = np.arange(acc.shape[1])[:, None]
+                for m in [m for m in moving if legs[target_idx] in J_offset and legs[m] in J_offset]:
+                    if q_legs[m] is None:
+                        nodes = [(np.full(measure.size, target_node), np.ones(measure.size))]
+                    else:
+                        i0, i1, w0, w1 = _node_weights(logq_grid[legs[m]], q_legs[m])
+                        nodes = [(i0, w0), (i1, w1)]
+                    n_m = dC[m].shape[2]
+                    for i, w in nodes:
+                        cols = J_offset[legs[m]] + i[:, None, None] * n_m + np.arange(n_m)
+                        val = dC[m] * w[:, None, None]
+                        np.add.at(acc[0], (rows, cols), val)
+                        np.add.at(acc[1], (rows, cols), val**2)
+                return acc.reshape(2, -1)
+
+            directions = (0,) if mode == 'forward' else (1,) if mode == 'backward' else (0, 1)       # 0 forward, 1 reverse
+            rates, potentials, rows = [], [], []
+            for name, legs, interp in [(process_name, all_species, interps)] + ([] if partner is None else [(partner, all_species_p, interps_p)]):
+                rho = []
+                for k in range(n_total):
+                    f = (np.ones(measure.size) if k in frozen else
+                         interp[legs[k]](np.full(measure.size, q1_mag) if k == target_idx else q_legs[k]))
+                    rho.append(f if legs[k] in self.density else np.reshape(np.clip(f, 0, None), (-1, 1, 1)))
+                block = [r if k in frozen else np.eye(r.shape[-1]) + eta[k] * r for k, r in enumerate(rho)]
+                basis = [_hermitian_basis(r.shape[-1]) for r in rho]
+                dC = [0.0] * n_total
+                for d in directions:
+                    X = [rho[k] if (k < n_in) != d else block[k] for k in range(n_total)]      # consumed, or produced
+                    T, K = amplitude(self.process_configs[name], d)
+                    if want_J:                                 # sign (2 d - 1): + where the direction produces the observed leg
+                        dC = [dC[m] + self._rest_scale[d] * sign * (2 * d - 1) * (1.0 if (m < n_in) != d else eta[m])
+                              * response(X, T, K, m, basis) if m in moving else 0.0 for m in range(n_total)]
+                        continue
+                    P = potential(X, T, K)
+                    rates.append(sign * np.einsum('bij,bji->b', P, X[target_idx]).real)
+                    if legs[target_idx] in self.density:
+                        potentials += list(_coordinates(basis[target_idx], P).T)
+                if want_J:
+                    rows.append(node_sums(dC, legs))
+            if want_J:
+                return np.concatenate(rows, axis=1)
+            if len(rates) == 1 and not potentials:
+                return _flush(rates[0])
+            return np.stack([_flush(c) for c in ([] if len(rates) == 1 else [sum(rates[1:], rates[0])]) + rates + potentials], axis=1)
+
         # Jacobian columns: d(net integrand)/d f_s(q_i) for every species s and
         # grid node i, laid out after the three joint columns. Column offsets per
         # species follow species_list. Used by the full-Jacobian exponential step.
@@ -1031,11 +1313,11 @@ class BEST:
         if want_J:
             J_offset = {}
             off = 0
-            for sp_ in self.species_list:
+            for sp_ in self.species_list + list(self.density):
                 J_offset[sp_] = off
-                off += len(self.r_grids[sp_])
+                off += len(self.r_grids[sp_]) * self._n_coordinates(sp_)
             n_cols = off
-            logq_grid = {sp_: np.log(self.r_grids[sp_]) for sp_ in self.species_list}
+            logq_grid = {sp_: np.log(self.r_grids[sp_]) for sp_ in J_offset}
             target_node = int(np.argmin(np.abs(self.r_grids[target_species] - q1_mag)))
 
         # _node_weights: linear weights in log q between the two neighbouring nodes
@@ -1100,6 +1382,10 @@ class BEST:
                     BW *= f_arr[k]; FW *= block
             return FW, BW
 
+        if samples is not None:                # a zero-mode term at its own samples (_flavor_sums)
+            E_t = np.sqrt((q1_mag / a)**2 + masses[target_idx]**2)
+            return _flavor_pack(*samples)
+
         if n_total == 3:
             # Two-body kinematics (1 <-> 2). With the target fixed and the conserved
             # leg c from momentum conservation, energy conservation fixes the angle of
@@ -1150,6 +1436,14 @@ class BEST:
                 for comp in (mom_x, mom_y, mom_z):
                     comp[c_idx] = -(sgn[target_idx] * comp[target_idx] + sgn[s_idx] * comp[s_idx]) / sgn[c_idx]
 
+                q_legs = [None] * n_total
+                q_legs[s_idx] = np.where(valid, p_s, p_fill) * a
+                q_legs[c_idx] = np.where(valid, p_c, p_fill) * a
+                momenta = np.stack([mom_x, mom_y, mom_z], axis=1)
+                measure = np.where(valid, E_s * log_range / (8.0 * np.pi * p_t), 0.0)   # dE_s/(8 pi p_t)
+                if flavor is not None:
+                    return _flavor_pack(momenta, q_legs, measure, ~valid, wgt)
+
                 # occupations at the exact momenta (comoving q = a p); invalid samples
                 # are evaluated at a harmless point and get zero weight
                 f_arr = [None] * n_total
@@ -1157,12 +1451,7 @@ class BEST:
                 f_arr[s_idx] = np.clip(interps[all_species[s_idx]](np.where(valid, p_s, p_fill) * a), 0, None)
                 f_arr[c_idx] = np.clip(interps[all_species[c_idx]](np.where(valid, p_c, p_fill) * a), 0, None)
                 FW, BW = _statistics(f_arr, N)
-                q_legs = [None] * n_total
-                q_legs[s_idx] = np.where(valid, p_s, p_fill) * a
-                q_legs[c_idx] = np.where(valid, p_c, p_fill) * a
 
-                momenta = np.stack([mom_x, mom_y, mom_z], axis=1)
-                measure = np.where(valid, E_s * log_range / (8.0 * np.pi * p_t), 0.0)   # dE_s/(8 pi p_t)
                 common, common_b, common_fp, common_bp = _weights(momenta, measure, E_t, ~valid)   # |M|^2 may be nan off shell
                 if partner is None:
                     return _pack(FW, BW, common, common_b, f_arr, q_legs, wgt)
@@ -1374,24 +1663,29 @@ class BEST:
             p_c = np.sqrt(p_c_sq)
             measure *= np.where(valid, phase, 0.0)
 
-            # occupations at the exact comoving momenta
-            f_arr = [None] * n_total
+            # the exact comoving momenta
             q_legs = [None] * n_total
-            f_arr[target_idx] = np.clip(interps[all_species[target_idx]](np.full(N, q1_mag)), 0, None)
             for k in sampled:
                 pk = np.sqrt(mom_x[k]**2 + mom_y[k]**2 + mom_z[k]**2)
                 q_legs[k] = pk * a
-                f_arr[k] = np.clip(interps[all_species[k]](q_legs[k]), 0, None)
             q_legs[s_idx] = np.where(valid, p_s, p_max) * a
             q_legs[c_idx] = np.where(valid, p_c, p_max) * a
-            f_arr[s_idx] = np.clip(interps[all_species[s_idx]](q_legs[s_idx]), 0, None)
-            f_arr[c_idx] = np.clip(interps[all_species[c_idx]](q_legs[c_idx]), 0, None)
-            FW, BW = _statistics(f_arr, N)
-
             momenta = np.stack([mom_x, mom_y, mom_z], axis=1)
             bad = ~valid                           # |M|^2 may be nan off shell
             for k in range(n_total):
                 bad |= (energies[k] < cutoff_e)
+            if flavor is not None:
+                return _flavor_pack(momenta, q_legs, measure, bad, wgt)
+
+            # occupations there
+            f_arr = [None] * n_total
+            f_arr[target_idx] = np.clip(interps[all_species[target_idx]](np.full(N, q1_mag)), 0, None)
+            for k in sampled:
+                f_arr[k] = np.clip(interps[all_species[k]](q_legs[k]), 0, None)
+            f_arr[s_idx] = np.clip(interps[all_species[s_idx]](q_legs[s_idx]), 0, None)
+            f_arr[c_idx] = np.clip(interps[all_species[c_idx]](q_legs[c_idx]), 0, None)
+            FW, BW = _statistics(f_arr, N)
+
             common, common_b, common_fp, common_bp = _weights(momenta, measure, E_t, bad)
             if partner is None:
                 return _pack(FW, BW, common, common_b, f_arr, q_legs, wgt)
@@ -1413,14 +1707,18 @@ class BEST:
                             r_index=0, t=0.0):
         """Rates of the observed species at one grid point from the active
         processes. Returns {(species, process): (net, forward, backward, J_row or
-        None)}; a process with a CP-conjugate partner adds the partner's species
-        at the same slot, integrated on the same samples."""
+        None, potentials or None)}; a process with a CP-conjugate partner adds the
+        partner's species at the same slot, integrated on the same samples. potentials:
+        for a species with flavors, the coordinates of the potentials of the forward
+        and of the reverse direction (see _flavor_pack), subject to the same quality
+        control as the rates."""
         want_J = getattr(self, '_want_jacobian', False)
         n_J = self._n_jacobian_cols() if want_J else 0
+        n_c = self._n_coordinates(species)
         totals = {}
 
-        def accumulate(sp, proc, result_f, result_b, J_row):
-            tot = totals.setdefault((sp, proc), [0.0, 0.0, 0.0, np.zeros(n_J) if want_J else None])
+        def accumulate(sp, proc, result_f, result_b, J_row, potentials=None):
+            tot = totals.setdefault((sp, proc), [0.0, 0.0, 0.0, np.zeros((n_c, n_J)) if want_J else None, potentials])
             tot[0] += result_b.mean - result_f.mean
             tot[1] += result_f.mean
             tot[2] += result_b.mean
@@ -1429,6 +1727,13 @@ class BEST:
 
         def rel_err(result):
             return result.sdev / abs(result.mean) if result.mean != 0 else np.inf
+
+        def potentials_of(res, members, n_dir):
+            """The potentials of the members' species, the last columns of an integration (_flavor_pack):
+            [direction, coordinate] per member, None for a species without flavors."""
+            sizes = [n_dir * self.density[sp].shape[-1]**2 if sp in self.density else 0 for sp, _ in members]
+            parts = np.split(np.array([x.mean for x in res[len(res) - sum(sizes):]]), np.cumsum(sizes)[:-1])
+            return [part.reshape(n_dir, -1) if part.size else None for part in parts]
 
         def integrate(integrator, batch, nitn, neval, alpha):
             res = integrator(batch, nitn=nitn, neval=neval, alpha=alpha)
@@ -1475,6 +1780,7 @@ class BEST:
                 process_name, species, r_target, mode='joint', t=t)
             res, _ = integrate(integrator_j, batch_j, nitn, neval, alpha)
             results = [(res[1 + 2 * m], res[2 + 2 * m]) for m in range(len(members))]   # correlated gvars
+            potentials = potentials_of(res, members, 2)
             J_rows = [None] * len(members)
             if want_J:
                 # Jacobian row on the adapted map, accumulated in chunks so that the
@@ -1484,7 +1790,7 @@ class BEST:
                 # and summed over the group
                 batch_J = self.collision_integrand_batch(
                     process_name, species, r_target, mode='jacobian', t=t)
-                J_part = np.zeros((2, n_J * len(members)))
+                J_part = np.zeros((2, n_c * n_J * len(members)))
                 n_samp = 0
                 for b_i, (x, wgt) in enumerate(integrator_j.random_batch()):
                     n_samp += x.shape[0]
@@ -1494,15 +1800,18 @@ class BEST:
                 self.sub_comm.Allreduce(J_part, J_all, op=MPI.SUM)
                 # per-entry Monte Carlo error of the row sum (importance sampling):
                 # var(sum) ~ sum c^2 - (sum c)^2 / N; an entry that is not resolved
-                # (|J| < J_SIG * sigma, the rate QC rule at J_SIG = 1) is set to 0
+                # (|J| < J_SIG * sigma, the rate QC rule at J_SIG = 1) is set to 0. With
+                # flavors the entry is the block of the coordinates of the observed node
+                # and of the column's node, |J| its Frobenius norm and sigma^2 the sum of
+                # the variances: the rule is the same in every flavor basis
                 J_sig = float(getattr(self, 'J_SIG', 0.0))
                 J_rows = []
-                for m in range(len(members)):
-                    cols = slice(m * n_J, (m + 1) * n_J)
-                    row = J_all[0, cols]
+                widths = self._jacobian_blocks()
+                norm = lambda y: np.sqrt(np.add.reduceat(y.sum(axis=0), np.cumsum(widths) - widths))
+                for row, squares in zip(*J_all.reshape(2, len(members), n_c, n_J)):
                     if J_sig > 0.0:
-                        var = np.maximum(J_all[1, cols] - row ** 2 / max(n_samp, 1), 0.0)
-                        keep = np.abs(row) >= J_sig * np.sqrt(var)
+                        var = np.maximum(squares - row ** 2 / max(n_samp, 1), 0.0)
+                        keep = np.broadcast_to(np.repeat(norm(row ** 2) >= J_sig * norm(var), widths), row.shape)
                         self.error_stats['J_zeroed'] = self.error_stats.get('J_zeroed', 0) + int((~keep & (row != 0)).sum())
                         self.error_stats['J_kept'] = self.error_stats.get('J_kept', 0) + int(keep.sum())
                         row = np.where(keep, row, 0.0)
@@ -1537,6 +1846,11 @@ class BEST:
                     res_g, err = integrate(integrator_g, batch_g, nitn, neval, alpha)
                     self.error_stats['gain_repeated'] = self.error_stats.get('gain_repeated', 0) + 1
                 self._gain_error[key, section] = err
+                if species in self.density:                 # the potentials of the gain come with it, from the same samples
+                    for own, new in zip(potentials, potentials_of(res_g, members, 1)):
+                        own[0 if gain == 'forward' else 1] = new[0]
+                    if partner is None:
+                        res_g = res_g[0]
                 direct = [res_g] if partner is None else [res_g[1 + m] for m in range(len(members))]
                 results = [(rf, d) if sign > 0 else (d, rb) for (rf, rb), d in zip(results, direct)]
                 total = res_g if partner is None else res_g[0]
@@ -1579,19 +1893,36 @@ class BEST:
                               f"BW unmeasurable rel_err_b={rel_b:.2f}")
                     continue
             for m, ((sp, proc), (result_f, result_b)) in enumerate(zip(members, results)):
-                accumulate(sp, proc, result_f, 0.0 * result_b if zero_b else result_b, J_rows[m])
+                if zero_b and potentials[m] is not None:
+                    potentials[m][1] = 0.0
+                accumulate(sp, proc, result_f, 0.0 * result_b if zero_b else result_b, J_rows[m], potentials[m])
 
         return totals
 
+    def _n_coordinates(self, species):
+        """The state variables of a species per node: f, or the real coordinates of its density matrix."""
+        return self.density[species].shape[-1]**2 if species in self.density else 1
+
+    def _jacobian_blocks(self):
+        """The number of columns of the Jacobian of each node, in the order of the columns."""
+        return np.concatenate([np.full(len(self.r_grids[sp]), self._n_coordinates(sp))
+                               for sp in self.species_list + list(self.density)])
+
     def _n_jacobian_cols(self):
-        return sum(len(self.r_grids[sp]) for sp in self.species_list)
+        return sum(len(self.r_grids[sp]) * self._n_coordinates(sp) for sp in self.species_list + list(self.density))
 
     def _jacobian_offsets(self):
         offsets, off = {}, 0
-        for sp in self.species_list:
+        for sp in self.species_list + list(self.density):
             offsets[sp] = off
-            off += len(self.r_grids[sp])
+            off += len(self.r_grids[sp]) * self._n_coordinates(sp)
         return offsets
+
+    def _own_blocks(self, species):
+        """The entries [node, a, b] of the Jacobian of a species with flavors on its own nodes: the rate of the
+        coordinate a of a node against the coordinate b of the same node (rows of the species, all columns)."""
+        own = np.arange(len(self.r_grids[species]) * self._n_coordinates(species)).reshape(len(self.r_grids[species]), -1)
+        return own[:, :, None], self._jacobian_offsets()[species] + own[:, None, :]
 
     # ------------------------------------------------------------------
     # Rate computation over grid (Vegas)
@@ -1643,9 +1974,12 @@ class BEST:
                     out_keys.append(((cp['input'] + cp['output'])[slot], config['cp_conjugate']))
 
             n_r = len(self.r_grids[species])
+            n_c = self._n_coordinates(species)
             want_J = getattr(self, '_want_jacobian', False)
             local = {key: [np.zeros(n_r), np.zeros(n_r), np.zeros(n_r),
-                           np.zeros((n_r, self._n_jacobian_cols())) if want_J else None] for key in out_keys}
+                           np.zeros((n_r * n_c, self._n_jacobian_cols())) if want_J else None,
+                           np.zeros((n_r, 2, self.density[species].shape[-1]**2)) if species in self.density else None]
+                     for key in out_keys}
 
             block_size = n_r // self.n_r_parallel
             remainder = n_r % self.n_r_parallel
@@ -1666,7 +2000,9 @@ class BEST:
                     arrays = local[key_]
                     arrays[0][i], arrays[1][i], arrays[2][i] = tot[:3]
                     if want_J:
-                        arrays[3][i] = tot[3]
+                        arrays[3][i * n_c:(i + 1) * n_c] = tot[3]
+                    if tot[4] is not None:
+                        arrays[4][i] = tot[4]
                 if (self.sub_rank == 0
                         and (idx + 1) % max(1, len(my_r_indices) // 5) == 0):
                     elapsed = time.time() - t_sp
@@ -1680,13 +2016,15 @@ class BEST:
                               f"ETA={eta:.0f}s", flush=True)
 
             for key_ in out_keys:
-                rates_local, fwd_local, bwd_local, J_local = local[key_]
+                rates_local, fwd_local, bwd_local, J_local, pot_local = local[key_]
                 if self.sub_rank != 0:
                     rates_local[:] = 0.0
                     fwd_local[:] = 0.0
                     bwd_local[:] = 0.0
                     if want_J:
                         J_local[:] = 0.0
+                    if pot_local is not None:
+                        pot_local[:] = 0.0
 
                 rates = np.zeros_like(rates_local)
                 fwd = np.zeros_like(fwd_local)
@@ -1701,6 +2039,10 @@ class BEST:
                     J_all = np.zeros_like(J_local)
                     self.world_comm.Allreduce(J_local, J_all, op=MPI.SUM)
                     self._pass_jacobian[key_] = J_all
+                if pot_local is not None:
+                    pot = np.zeros_like(pot_local)
+                    self.world_comm.Allreduce(pot_local, pot, op=MPI.SUM)
+                    self._pass_potentials[key_] = pot
 
             if self.world_rank == 0:
                 print(f"    [Vegas] done in {time.time()-t_sp:.1f}s, "
@@ -1770,16 +2112,26 @@ class BEST:
         want_J = getattr(self, '_want_jacobian', False)
         if want_J:
             n_J = self._n_jacobian_cols()
-            species_J = {sp: np.zeros((len(self.r_grids[sp]), n_J)) for sp in self.species_list}
+            species_J = {sp: np.zeros((len(self.r_grids[sp]) * self._n_coordinates(sp), n_J))
+                         for sp in self.species_list + list(self.density)}
             self._pass_jacobian = {}
+        # species with flavors: the potentials of the gain and of the loss, [node, coordinate]
+        gain_potentials = {sp: np.zeros((len(self.r_grids[sp]), rho.shape[-1]**2)) for sp, rho in self.density.items()}
+        loss_potentials = {sp: np.zeros_like(gain_potentials[sp]) for sp in self.density}
+        self._pass_potentials = {}
 
 
         def accumulate(process, species, side, n_s, k, kf, kb):
             # per-slot alignment of the physical gain/loss (see the docstring)
             key = (species, process)
-            species_rates[species]    += n_s * k[key]
             if want_J:
                 species_J[species] += n_s * self._pass_jacobian[key]
+            if species in self.density:                  # the same alignment of its potentials [node, forward or reverse]
+                fw, bw = self._pass_potentials[key][:, 0], self._pass_potentials[key][:, 1]
+                gain_potentials[species] += n_s * (bw if side == 'input' else fw)
+                loss_potentials[species] += n_s * (fw if side == 'input' else bw)
+                return
+            species_rates[species]    += n_s * k[key]
             species_forward[species]  += n_s * kf[key]   # original semantics
             species_backward[species] += n_s * kb[key]
             gain, loss = (kb[key], kf[key]) if side == 'input' else (-kf[key], -kb[key])
@@ -1795,7 +2147,7 @@ class BEST:
             output_species = config['output']
             partner = config['cp_conjugate']
 
-            for species in self.species_list:
+            for species in self.species_list + list(self.density):
                 n_in_s = input_species.count(species)
                 n_out_s = output_species.count(species)
 
@@ -1809,7 +2161,7 @@ class BEST:
                     # samples; it is booked under the partner process (same multiplicity)
                     cp = self.process_configs[partner]
                     sp_p = (cp['input'] if side == 'input' else cp['output'])[legs.index(species)]
-                    if partner in species_gain_p and sp_p in self.species_list:
+                    if partner in species_gain_p and sp_p in self.species_list + list(self.density):
                         accumulate(partner, sp_p, side, n_s, k, kf, kb)
                     done.add((partner, sp_p, side))
 
@@ -1849,6 +2201,14 @@ class BEST:
         for name in [p for p in active_processes if p in self.custom_terms]:
             func, jacobian = self.custom_terms[name]
             for sp, (gain, loss) in func(self).items():
+                if sp in self.density:               # with flavors: the potentials (Pi+, Pi-) of the term
+                    basis = _hermitian_basis(self.density[sp].shape[-1])
+                    gain_potentials[sp] += _coordinates(basis, gain)
+                    loss_potentials[sp] += _coordinates(basis, loss)
+                    if want_J and jacobian is None:
+                        species_J[sp][self._own_blocks(sp)] += _generator(
+                            basis, 0.5 * (np.asarray(loss) - self.interpolators[sp].eta * np.asarray(gain)))
+                    continue
                 if sp not in species_rates:          # prescribed species: skipped, as for a process
                     continue
                 gain = np.asarray(gain, float)
@@ -1868,7 +2228,7 @@ class BEST:
                     for sp2, block in blocks.items():
                         if sp2 not in offsets:
                             continue
-                        species_J[sp][:, offsets[sp2]:offsets[sp2] + len(self.r_grids[sp2])] += block
+                        species_J[sp][:, offsets[sp2]:offsets[sp2] + len(self.r_grids[sp2]) * self._n_coordinates(sp2)] += block
 
         # zero modes: the parts of a process with legs at rest in their zero modes. For a target in
         # motion every choice of the other legs at rest is one term: with two legs in motion a line
@@ -1876,7 +2236,9 @@ class BEST:
         # over the legs in motion (_zero_mode_sampled). Identical legs give equal terms, taken once
         # with their number. A term carries its derivatives with respect to the zero modes of its
         # legs at rest, which give the exponential steps the zero modes' columns of the Jacobian
-        # (_zero_mode_system).
+        # (_zero_mode_system). A process with flavors has the same terms (its legs at rest are species
+        # without flavors): the sums over the legs in motion are those of _flavor_pack, and the term
+        # of a species with flavors is a pair of potentials (_flavor_term).
         self._zero_mode_terms = []
         for name in [p for p in active_processes if p in self.process_configs]:
             cfg = self.process_configs[name]
@@ -1902,7 +2264,7 @@ class BEST:
                                          sum(legs[i] == c and i >= n_in for i in rest)) for c in {legs[i] for i in rest}))
                     if own_reverse:                  # the two directions are one reaction: a class and its mirror together
                         comp = min(comp, tuple((c, k_out, k_in) for c, k_in, k_out in comp))
-                    if sp not in species_rates:      # prescribed species: observed only where its grid counts the reactions for the zero modes
+                    if sp not in species_rates and sp not in self.density:   # prescribed species: observed only where its grid counts the reactions for the zero modes
                         counts_on, counts_side, _ = self._zero_mode_stoichiometry(name, comp)
                         if sp != counts_on or counts_side not in (None, side):
                             continue
@@ -1915,6 +2277,11 @@ class BEST:
                     dnet = {c: times * d for c, d in term[2].items()}
                     J_t = None if term[3] is None else times * term[3]
                     self._zero_mode_terms.append((name, sp, comp, gain, loss, dnet, J_t, side))
+                    if sp in self.density:           # with flavors: the potentials of the term (_flavor_term)
+                        gain_potentials[sp] += gain
+                        loss_potentials[sp] += loss
+                        if want_J:
+                            species_J[sp] += J_t
                     if sp not in species_rates:
                         continue
                     species_rates[sp] += gain - loss
@@ -1930,8 +2297,9 @@ class BEST:
         self.loss_rates = species_loss
         self.gain_rates_by_process = species_gain_p
         self.loss_rates_by_process = species_loss_p
+        self.gain_potentials, self.loss_potentials = gain_potentials, loss_potentials
         if want_J:
-            self.jacobian = species_J      # rows: target species' nodes; columns: all species' nodes
+            self.jacobian = species_J      # rows: target species' nodes; columns: all species' nodes (with flavors: the coordinates of each node)
         # quality control: this pass's counts summed over the group leaders (a group's integration counts once), rel_err range over all
         es, lead = self.error_stats, self.sub_rank == 0
         for k in ('dropped', 'neglected', 'gain_fallback', 'gain_repeated', 'bw_zeroed', 'J_zeroed', 'J_kept'):
@@ -1968,6 +2336,7 @@ class BEST:
         at E = m, p = 0 and weighted as in _rest_weights, the two other legs in motion fixed by
         the four delta functions up to one energy,
         d^3p_r d^3p_s (2 pi)^4 delta^4 / ((2 pi)^6 4 E_r E_s) = dE_r / (8 pi p_t).
+        A process with flavors: the same nodes, with the matrices of the legs (_flavor_sums, _flavor_term).
         Returns (gain, loss, dnet, J) on the target's grid: gain and loss carry the multiplicity
         of the target on its side, dnet = {species: d(gain - loss)/dN0} for the zero modes of
         the legs at rest, and J, when the step wants the Jacobian (exprb_full), is
@@ -2008,6 +2377,11 @@ class BEST:
         bounded = sgn[r] == sgn[s]                    # r and s on one side: K_r + K_s = S, else K_r free
         sum_f, sum_b = np.zeros_like(q), np.zeros_like(q)
         J = np.zeros((len(q), self._n_jacobian_cols())) if want_J else None
+        sums = None
+        if cfg['flavor'] is not None:                 # with flavors: the sums of _flavor_pack over the nodes of the quadrature (_flavor_sums)
+            n_c = self._n_coordinates(target)
+            sums = (sum_f, sum_b, np.zeros((len(q), 2, n_c)) if target in self.density else None,
+                    np.zeros((len(q), n_c, self._n_jacobian_cols())) if want_J else None)
         for j in range(len(q)):
             A = -(sgn[tgt] * E_t[j] + W)              # sgn_r E_r + sgn_s E_s
             S = sgn[r] * A - mass[r] - mass[s]
@@ -2053,6 +2427,13 @@ class BEST:
             mom[r, 0], mom[r, 2] = p_r * np.sqrt(1.0 - cos**2), p_r * cos
             mom[s] = -(sgn[tgt] * mom[tgt] + sgn[r] * mom[r]) / sgn[s]
             p = {r: p_r, s: np.sqrt(p_s2[ok])}
+            if sums is not None:
+                at = self._flavor_sums(name, tgt, rest, (fw, bw), q[j], t, mom, [a * p[i] if i in p else None for i in range(len(legs))],
+                                       w / (8.0 * np.pi * p_t[j]))
+                for part, value in zip(sums, at):
+                    if part is not None:
+                        part[j] = value
+                continue
             f = {tgt: np.full(n, self.distributions_1d[target][j]),
                  r: self.interpolators[legs[r]](p[r] * a), s: self.interpolators[legs[s]](p[s] * a)}
 
@@ -2081,6 +2462,8 @@ class BEST:
                     i0, i1, w0, w1 = _node_weights(lg[legs[i]], p[i] * a)
                     np.add.at(J[j], offs[legs[i]] + i0, d * w0)
                     np.add.at(J[j], offs[legs[i]] + i1, d * w1)
+        if sums is not None:
+            return self._flavor_term(target, side, n_s, (fw, bw, dfw, dbw), *sums)
         FW_t, BW_t = pref * fw * sum_f, pref * bw * sum_b
         gain, loss = (BW_t, FW_t) if side == 'input' else (FW_t, BW_t)
         dnet = {c: (1.0 if side == 'input' else -1.0) * pref * (dbw[c] * sum_b - dfw[c] * sum_f) for c in dfw}
@@ -2105,7 +2488,17 @@ class BEST:
         (_rest_weights) and the statistics. Returns as _zero_mode_rates, J through the
         interpolation at p* (_node_weights); None when the kinematics is closed, and for two
         legs of equal mass on opposite sides with nothing left for them (forward scattering:
-        no p* is singled out)."""
+        no p* is singled out).
+        A target with flavors: the reaction at p* gives the potentials of the two directions there (_flavor_pack),
+        matrices P in its flavors, of the direction that consumes it with X = rho and of the one that produces it
+        with X = 1 + eta rho. A node of the line takes the potential
+            profile * S P S^dagger,      S = X(node)^-1/2 X(p*)^1/2:
+        the rule above, rate at p* over the node's own occupation, for matrices. It is positive, the node's
+        number of reactions Tr[S P S^dagger X(node)] = Tr[P X(p*)] is that at p* whatever the matrices (the
+        numbers on the grid are those of a species without flavors), and where rho(node), rho(p*) and P commute
+        -- flavors that do not mix, or one flavor -- each flavor has the rule above. A direction that X(node)
+        does not hold gets no potential (_power). J: that of the reaction at p* (the numbers have their full
+        derivative; the turn of rho from p* to a node is not in it)."""
         cfg = self.process_configs[name]
         legs = cfg['input'] + cfg['output']
         n_in = cfg['n_in']
@@ -2150,6 +2543,18 @@ class BEST:
         mom[tgt, 2, 0], mom[u, 2, 0] = p_star, -sgn[tgt] * sgn[u] * p_star
         rate = cfg[side].count(target) * a**3 * cfg['symmetry_factor'] * p_star / (4.0 * np.pi * spread)
         fw, bw, dfw, dbw = self._rest_weights(legs, n_in, rest, a)
+        if cfg['flavor'] is not None:                         # with flavors: the reaction at p* by _flavor_pack, its weight that of the line
+            kf, kb, pot, J = self._flavor_sums(name, tgt, rest, (fw, bw), q_star, t, mom, [np.array([q_star]) if i in (tgt, u) else None for i in range(len(legs))],
+                                               np.array([2.0 * E_t * self.species_dof.get(target, 1) * a**3 * p_star / (4.0 * np.pi * spread)]))
+            if pot is not None:                               # the potentials at p* onto the nodes of the line
+                basis = _hermitian_basis(self.density[target].shape[-1])
+                rho = [self.density[target], self.interpolators[target](q_star)]                  # at the nodes, at p*
+                block = [np.eye(len(basis[0])) + self.interpolators[target].eta * r for r in rho]
+                S = [_power(X[0], -0.5) @ _power(X[1], 0.5) for X in ((rho, block) if tgt < n_in else (block, rho))]   # forward, reverse: consumed or produced
+                pot = profile[:, None, None] * np.stack([_coordinates(basis, s @ _matrices(basis, P) @ s.conj().swapaxes(1, 2))
+                                                         for s, P in zip(S, pot)], axis=1)
+            return self._flavor_term(target, side, cfg[side].count(target), (fw, bw, dfw, dbw), kf * profile, kb * profile, pot,
+                                     None if J is None else profile[:, None, None] * J)
         R_f = rate * float(cfg['matrix_element_squared'](mom)[0])
         R_b = rate * float(self._reverse_matrix_element(name)(mom)[0])
         eta = {i: {'boson': 1.0, 'fermion': -1.0}.get(self.species_config[legs[i]], 0.0) for i in (tgt, u)}
@@ -2204,11 +2609,62 @@ class BEST:
         self._integrator_suffix = ('_in' if side == 'input' else '_out') + '_rest' + '_'.join(str(i) for i in rest)
         _, kf, kb = self._compute_rates_single_pass([name], t=t, species_filter=[target])
         self._legs_at_rest, self._rest_scale, self._force_target_side, self._integrator_suffix = (), (1.0, 1.0), None, ''
+        if cfg['flavor'] is not None:
+            return self._flavor_term(target, side, n_s, (fw, bw, dfw, dbw), kf[(target, name)], kb[(target, name)], self._pass_potentials.get((target, name)),
+                                     self._pass_jacobian[(target, name)] if getattr(self, '_want_jacobian', False) else None)
         kf, kb = n_s * kf[(target, name)], n_s * kb[(target, name)]      # signed with the side, like the rates of a process
         gain, loss = (bw * kb, fw * kf) if side == 'input' else (-fw * kf, -bw * kb)
         dnet = {c: dbw[c] * kb - dfw[c] * kf for c in dfw}
         J = n_s * self._pass_jacobian[(target, name)] if getattr(self, '_want_jacobian', False) else None
         return gain, loss, dnet, J
+
+    def _flavor_sums(self, name, tgt, rest, scale, q_t, t, momenta, q_legs, measure):
+        """The sums of _flavor_pack over given samples -- the nodes of a quadrature, the momentum of a line -- for a
+        zero-mode term of a process with flavors: the target (slot tgt) at the comoving momentum q_t, the legs
+        `rest` at rest with the weights scale of the two directions (_rest_weights), the momenta of all legs, the
+        comoving momenta q_legs of the legs in motion and the phase-space weight of each sample. Returns what a rate
+        pass returns at a node: the forward and the reverse rate without the weights of the legs at rest, signed
+        with the target's side; for a target with flavors the potentials of the two directions,
+        [direction, coordinate], else None; the rows of the Jacobian [coordinate, column] with those weights when
+        the step wants them, else None."""
+        cfg = self.process_configs[name]
+        target, n_c = (cfg['input'] + cfg['output'])[tgt], self._n_coordinates((cfg['input'] + cfg['output'])[tgt])
+        samples = (momenta, q_legs, measure, np.zeros(measure.size, bool))
+        self._legs_at_rest, self._rest_scale, self._force_target_side = tuple(rest), scale, 'input' if tgt < cfg['n_in'] else 'output'
+        cols = self.collision_integrand_batch(name, target, q_t, 'joint', t, samples).sum(axis=0)
+        J = None
+        if getattr(self, '_want_jacobian', False):
+            J = self.collision_integrand_batch(name, target, q_t, 'jacobian', t, samples + (np.ones(measure.size),))[0]
+            J = J[:n_c * self._n_jacobian_cols()].reshape(n_c, -1)                  # ours; a partner's rows follow
+        self._legs_at_rest, self._rest_scale, self._force_target_side = (), (1.0, 1.0), None
+        own = 1 + 2 * (1 if cfg['cp_conjugate'] is None else 2)                    # the columns of _flavor_pack: the sum, two rates each of ours and a partner's, the potentials
+        return cols[1], cols[2], cols[own:own + 2 * n_c].reshape(2, n_c) if target in self.density else None, J
+
+    def _flavor_term(self, target, side, n_s, rest_weights, kf, kb, pot, J):
+        """A zero-mode term of a process with flavors, (gain, loss, dnet, J) as _zero_mode_rates returns it, from
+        the sums over the legs in motion on the target's grid (a rate pass, or _flavor_sums node by node): kf, kb,
+        and for a target with flavors pot[node, direction, coordinate]. The weights of the legs at rest
+        (_rest_weights) and the number n_s of the target on its side multiply them here. A target without flavors:
+        its rates, as in _zero_mode_sampled. With flavors gain and loss are the potentials of the gain and of the
+        loss, [node, coordinate] -- they join those of the processes (gain_potentials, loss_potentials) --, and dnet
+        the derivatives of the coordinates of the collision term (_collision_coordinates), node by node."""
+        fw, bw, dfw, dbw = rest_weights
+        J = None if J is None else n_s * J.reshape(-1, J.shape[-1])
+        if pot is None:
+            kf, kb = n_s * kf, n_s * kb
+            gain, loss = (bw * kb, fw * kf) if side == 'input' else (-fw * kf, -bw * kb)
+            return gain, loss, {c: dbw[c] * kb - dfw[c] * kf for c in dfw}, J
+        (w_g, dw_g, gain), (w_l, dw_l, loss) = ((bw, dbw, n_s * pot[:, 1]), (fw, dfw, n_s * pot[:, 0]))[::1 if side == 'input' else -1]
+        dnet = {c: self._collision_coordinates(target, dw_g[c] * gain, dw_l[c] * loss)[0].reshape(-1) for c in dfw}
+        return w_g * gain, w_l * loss, dnet, J
+
+    def _collision_coordinates(self, sp, gain, loss):
+        """The collision term {Pi+, 1 + eta rho}/2 - {Pi-, rho}/2 of the species with flavors sp for the potentials
+        gain and loss, all in coordinates [node, a], and its derivative with respect to the coordinates of rho at
+        the node, [node, a, b], the potentials held (L of _advance_multiplet without the Hamiltonian)."""
+        basis = _hermitian_basis(self.density[sp].shape[-1])
+        L = _generator(basis, 0.5 * _matrices(basis, loss - self.interpolators[sp].eta * gain))
+        return gain + np.einsum('iab,ib->ia', L, self._state(sp).reshape(gain.shape)), L
 
     def _fermion_ceiling(self, a):
         """Fermion occupations past 1 are set to F_FERMION_MAX and reported, as negative ones
@@ -2251,7 +2707,7 @@ class BEST:
 
     def _zero_mode_system(self, species, net, gain, loss, terms, J=None):
         """The linearized system of an exponential step with the tracked zero modes of the terms
-        as state variables, x = (f of the species, their N0): F = (net rates, dN0/dt)
+        as state variables, x = (f of the species, their N0; _state): F = (net rates, dN0/dt)
         and the Jacobian -- the grid's (J over all species, else the diagonal of
         assemble_A_Gamma) with, for every zero mode, the column dC/dN0 (the terms' own
         derivatives), the row d(dN0/dt)/df (the weighted column sums of the term's own J, else
@@ -2259,20 +2715,25 @@ class BEST:
         of each class of terms. The weighted sums of a zero mode's column and of its row
         vanish, so the step conserves the number of every class's reactions exactly, and a zero
         mode whose exchange with the grid is fast against the step relaxes within it like a
-        stiff node.
+        stiff node. A species with flavors is in the system with the coordinates of its density
+        matrix: without J the block of each of its nodes stands for the diagonal, the term of a
+        zero mode is its pair of potentials (_flavor_term), and the number is the trace.
         Returns (x0, F, Jx, zms), zms the species of the zero modes in the order of their rows."""
-        sizes = [len(self.r_grids[sp]) for sp in species]
+        sizes = [len(self.r_grids[sp]) * self._n_coordinates(sp) for sp in species]
         offs = dict(zip(species, np.cumsum([0] + sizes[:-1])))
         n = sum(sizes)
         zms = sorted({c for term in terms for c in term[5] if c in self.species_list})
         N = n + len(zms)
         col = {c: n + i for i, c in enumerate(zms)}
-        x0 = np.concatenate([self.distributions_1d[sp] for sp in species] + [np.array([self.zero_mode[c] for c in zms])])
+        x0 = np.concatenate([self._state(sp) for sp in species] + [np.array([self.zero_mode[c] for c in zms])])
         F, Jx = np.zeros(N), np.zeros((N, N))
-        for sp in species:
-            seg = slice(offs[sp], offs[sp] + len(self.r_grids[sp]))
+        for sp, size in zip(species, sizes):
+            seg = slice(offs[sp], offs[sp] + size)
             F[seg] = net[sp]
-            if J is None:
+            if J is None and sp in self.density:            # with flavors: the block of each node (_multiplet_system)
+                rows, cols = self._own_blocks(sp)
+                Jx[offs[sp] + rows, cols] = self._multiplet_system(sp)[2]
+            elif J is None:
                 Jx[seg, seg] = np.diag(-assemble_A_Gamma(self.distributions_1d[sp], gain[sp], loss[sp],
                                                          self.species_config.get(sp, 'boson'))[1])
             else:
@@ -2281,23 +2742,37 @@ class BEST:
             cols = [c for c in dnet if c in col]            # a prescribed species keeps its zero mode
             if sp in offs:
                 for c in cols:
-                    Jx[offs[sp]:offs[sp] + len(g), col[c]] += dnet[c]
+                    Jx[offs[sp]:offs[sp] + g.size, col[c]] += dnet[c]
             s, counts_side, factor = self._zero_mode_stoichiometry(name, comp)
             if sp != s or counts_side not in (None, side):
                 continue
             q = self.r_grids[sp]
             w = grid_weights(q) * q * q * self.species_dof.get(sp, 1) / (2.0 * np.pi**2)
+            net_t = g - l
+            if sp in self.density:                          # with flavors: the number of a node is the trace of rho
+                w = np.outer(w, np.trace(_hermitian_basis(self.density[sp].shape[-1]), axis1=1, axis2=2).real).reshape(-1)
+                net_t, L_t = self._collision_coordinates(sp, g, l)
+                net_t, own = net_t.reshape(-1), np.einsum('ia,iab->ib', w.reshape(g.shape), L_t).reshape(-1)
             for zm in [c for c in factor if c in col]:
-                F[col[zm]] += factor[zm] * (w @ (g - l))
+                F[col[zm]] += factor[zm] * (w @ net_t)
                 for c in cols:
                     Jx[col[zm], col[c]] += factor[zm] * (w @ dnet[c])
                 if sp in offs and J is not None:
                     Jx[col[zm], :n] += factor[zm] * (w @ J_t)
+                elif sp in self.density:
+                    Jx[col[zm], offs[sp]:offs[sp] + g.size] += factor[zm] * own
                 elif sp in offs:
                     eta = {'boson': 1.0, 'fermion': -1.0}.get(self.species_config[sp], 0.0)
                     f = np.maximum(self.distributions_1d[sp], 1e-300)
                     Jx[col[zm], offs[sp]:offs[sp] + len(g)] += factor[zm] * w * (eta * g / (1.0 + eta * f) - l / f)
         return x0, F, Jx, zms
+
+    def _state(self, species):
+        """The state variables of a species in the systems of the exponential steps: f at its nodes, or the real
+        coordinates of its density matrix (_hermitian_basis), node by node."""
+        if species in self.density:
+            return _coordinates(_hermitian_basis(self.density[species].shape[-1]), self.density[species]).reshape(-1)
+        return self.distributions_1d[species]
 
     def _floor_report(self, x_new, x0, sps, sizes, method):
         """Negative occupations of a state vector are set to the floor; the number moved
@@ -2461,7 +2936,9 @@ class BEST:
     def _seed_from_production(self, species):
         """Start an all-zero distribution from its production spectrum:
         f = f_seed * G(q)/max G, with G the net rate at f = 0 (pure gain, since
-        the loss is proportional to f). The amplitude f_seed is arbitrary as
+        the loss is proportional to f); a species with flavors: G the gain
+        potential, a positive matrix, over its largest eigenvalue on the grid.
+        The amplitude f_seed is arbitrary as
         long as it is negligible; results must not depend on it (check by
         changing it). COLLECTIVE: called by all ranks; rank 0 holds the result,
         which evolve_step broadcasts."""
@@ -2472,13 +2949,18 @@ class BEST:
                   f"rate pass via {', '.join(procs)} at t = {self.current_time:.3e}", flush=True)
         rates, _, _ = self._compute_rates_vegas(procs, t=self.current_time)
         if self.world_rank == 0:
-            G = np.clip(np.asarray(rates[species], float), 0.0, None)
-            if G.max() <= 0.0:
+            if species in self.density:
+                G = _matrices(_hermitian_basis(self.density[species].shape[-1]), self.gain_potentials[species])
+                G_max, state, interp = np.linalg.eigvalsh(G).max(), self.density, MatrixInterp
+            else:
+                G = np.clip(np.asarray(rates[species], float), 0.0, None)
+                G_max, state, interp = G.max(), self.distributions_1d, ExtrapolatingInterp
+            if G_max <= 0.0:
                 print(f"Species {species}: no production, left empty")
                 return
-            self.distributions_1d[species] = self.f_seed * G / G.max()
-            self.interpolators[species] = ExtrapolatingInterp(
-                self.r_grids[species], self.distributions_1d[species],
+            state[species] = self.f_seed * G / G_max
+            self.interpolators[species] = interp(
+                self.r_grids[species], state[species],
                 mass=self.species_mass.get(species, 0.0),
                 stat=self.species_config.get(species, 'boson'), a=self.scale_factor(self.current_time))
             print(f"Species {species}: all-zero distribution seeded from its production "
@@ -2491,7 +2973,9 @@ class BEST:
         # Species initialized empty are seeded once from their production spectrum
         # (collective: every rank runs the rate pass).
         self.step_hook(self)
-        for s in [s for s in self.species_list if s in self._empty_species]:
+        if self.density and method not in ('exprb', 'exprb_full'):
+            raise NotImplementedError("species with flavors are stepped with method='exprb' or 'exprb_full'")
+        for s in [s for s in self.species_list + list(self.density) if s in self._empty_species]:
             self._seed_from_production(s)
             self._empty_species.discard(s)
         self._want_jacobian = (method == 'exprb_full')
@@ -2508,6 +2992,7 @@ class BEST:
         self.distributions_1d = self.world_comm.bcast(
             self.distributions_1d, root=0)
         self.interpolators = self.world_comm.bcast(self.interpolators, root=0)
+        self.density = self.world_comm.bcast(self.density, root=0)
 
         # k1 = net rates (original 3-tuple return, unchanged). The per-slot
         # aligned gain/loss for the 'exprb' path are read from self.gain_rates /
@@ -2515,49 +3000,69 @@ class BEST:
         k1, _fwd, _bwd = self._compute_rates_vegas(
             active_processes, t=self.current_time)
 
-        # Assemble (A, Gamma) for exponential Rosenbrock-Euler and VERIFY the
-        # per-slot gain/loss alignment. A - Gamma*f must reproduce the net rate
-        # k1; if not, the slot assignment in _compute_rates_vegas is wrong (not
-        # the integrator). MPI-safe: rank 0 builds an error MESSAGE (or None) and
-        # broadcasts it, so ALL ranks raise together (raising on rank 0 alone
-        # would hang the others at the next collective).
         A_dict, Gamma_dict = {}, {}
 
-        def assemble():
-            exprb_err = None
-            if self.world_rank == 0:
+        def assemble(gain, loss, net):
+            """(A, Gamma) of every species for an exponential step that is made of them, from its gain and loss
+            ({species: array}, read on rank 0; gain None: nothing to assemble, the step of an extended system,
+            _zero_mode_system, takes the net rate). assemble_A_Gamma takes both as non-negative and clips them
+            at zero, so A - Gamma*f is the net rate only if they are. It is compared with net, the rate the step
+            is to take: a difference means a negative gain or loss (a custom term that returns a signed rate, a
+            process with a negative |M|^2 that the others of the step do not outweigh, the rates of a state that
+            a step too large has broken) or, with neither negative, gain and loss booked to the wrong slot in
+            _compute_rates_vegas. Rank 0 broadcasts the error, so that all ranks raise together (raised on rank 0
+            alone it would leave the others at their next collective call)."""
+            A, Gamma, err = {}, {}, None
+            if self.world_rank == 0 and gain is not None:
                 for species in self.species_list:
-                    stat = self.species_config.get(species, 'boson')
-                    A_dict[species], Gamma_dict[species] = assemble_A_Gamma(
-                        self.distributions_1d[species], self.gain_rates[species],
-                        self.loss_rates[species], stat)
-                    net = (A_dict[species]
-                           - Gamma_dict[species] * self.distributions_1d[species])
-
-                    scale = np.maximum(np.abs(self.gain_rates[species]),
-                                    np.abs(self.loss_rates[species]))
-                    if not (np.allclose(net, k1[species], rtol=1e-6, atol=1e-30)
-                            or np.all(np.abs(net - k1[species]) <= 1e-9 * np.maximum(scale, 1e-300))):
-                        bad = float(np.max(np.abs(net - k1[species])))
-                        exprb_err = (
-                            f"exprb slot alignment broken for '{species}': "
-                            f"A-Gamma*f != k1 (max diff {bad:.3e}). The per-slot "
-                            f"gain/loss assignment in _compute_rates_vegas is "
-                            f"wrong, not the integrator.")
+                    f = self.distributions_1d[species]
+                    A[species], Gamma[species] = assemble_A_Gamma(
+                        f, gain[species], loss[species], self.species_config.get(species, 'boson'))
+                    assembled = A[species] - Gamma[species] * f
+                    scale = np.maximum(np.abs(gain[species]), np.abs(loss[species]))
+                    if not (np.allclose(assembled, net[species], rtol=1e-6, atol=1e-30)
+                            or np.all(np.abs(assembled - net[species]) <= 1e-9 * np.maximum(scale, 1e-300))):
+                        bad = float(np.max(np.abs(assembled - net[species])))
+                        if min(np.min(gain[species]), np.min(loss[species])) < 0.0:
+                            err = ValueError(
+                                f"{method}: negative gain or loss of '{species}' (A-Gamma*f differs from the "
+                                f"net rate by up to {bad:.3e}). The exponential steps take gain >= 0 and "
+                                f"loss >= 0 of all they step together (exprb_seq: of each process, custom term "
+                                f"or CP pair) and clip both at zero; euler and heun use gain - loss.")
+                        else:
+                            err = AssertionError(
+                                f"exprb slot alignment broken for '{species}': "
+                                f"A-Gamma*f != net rate (max diff {bad:.3e}). The per-slot "
+                                f"gain/loss assignment in _compute_rates_vegas is "
+                                f"wrong, not the integrator.")
                         break
-            exprb_err = self.world_comm.bcast(exprb_err, root=0)
-            if exprb_err is not None:
-                raise AssertionError(exprb_err)
+            err = self.world_comm.bcast(err, root=0)
+            if err is not None:
+                raise err
+            return A, Gamma
 
         if method in ('exprb', 'exprb2', 'exprb_full'):     # exprb_full: the diagonal for the dt controller
-            assemble()
+            A_dict, Gamma_dict = assemble(self.gain_rates, self.loss_rates, k1)
+
+        # The system of exprb_full (_zero_mode_system): the species, their rates and Jacobian. The species
+        # with flavors follow the others with the coordinates of their density matrices (_multiplet_rates).
+        # They join the system of exprb as well when a zero-mode term is theirs: the zero mode and the nodes
+        # it exchanges with are stepped together.
+        species_x, rates_x, J_x = self.species_list, k1, self.jacobian if method == 'exprb_full' else None
+        joined = bool(self.density) and (method == 'exprb_full' or any(term[1] in self.density for term in self._zero_mode_terms))
+        if joined and self.world_rank == 0:
+            species_x, rates_x, J_x = species_x + list(self.density), dict(k1), None if J_x is None else dict(J_x)
+            for sp in self.density:
+                rates_x[sp], row = self._multiplet_rates(sp)
+                if J_x is not None:
+                    J_x[sp] = row
 
         # Adaptive dt
         dt_actual = dt
         if adapt_dt and self.world_rank == 0:
             for species in self.species_list:
                 f = self.distributions_1d[species]
-                f_safe = np.maximum(f, 1e-30)
+                f_safe = np.maximum(f, F_CHANGE_FLOOR)
                 if method in ('exprb', 'exprb2', 'exprb_full'):
                     # limit the REALIZED (phi1-damped) change, not the explicit
                     # one -> the stiff linear part no longer throttles dt
@@ -2576,9 +3081,8 @@ class BEST:
                                     dt * 10**np.floor(np.log10(ratio)))
             if self._zero_mode_terms:                   # the zero modes: the change the step would make
                 if method in ('exprb', 'exprb2', 'exprb_full', 'exprb_seq'):
-                    x0, F, Jx, zms = self._zero_mode_system(self.species_list, k1, self.gain_rates, self.loss_rates,
-                                                         self._zero_mode_terms,
-                                                         self.jacobian if method == 'exprb_full' else None)
+                    x0, F, Jx, zms = self._zero_mode_system(species_x, rates_x, self.gain_rates, self.loss_rates,
+                                                         self._zero_mode_terms, J_x)
                     dN = dict(zip(zms, _phi_apply(Jx, F, dt)[len(x0) - len(zms):]))
                 else:
                     f_now = {sp: self.distributions_1d[sp] for sp in self.species_list}
@@ -2590,9 +3094,17 @@ class BEST:
                     ratio = self.max_rel_change * max(self.zero_mode[zm], V0) / max(abs(x), 1e-300)
                     if ratio < 1.0:
                         dt_actual = min(dt_actual, dt * 10**np.floor(np.log10(ratio)))
+            for sp in self.density:                     # species with flavors: the same limit on _multiplet_change,
+                decade = 0                              # which is not proportional to dt: each decade is tried
+                                                        # (exprb_full too: the node-wise step stands for the change, as the diagonal above)
+                while self._multiplet_change(sp, dt * 10.0**decade) > self.max_rel_change:
+                    decade -= 1
+                dt_actual = min(dt_actual, dt * 10.0**decade)
             if dt_actual < dt:
                 print(f"    dt adapted: {dt:.3e} -> {dt_actual:.3e}")
         dt_actual = self.world_comm.bcast(dt_actual, root=0)
+        if self.world_rank == 0 and not joined:
+            self._step_multiplets(dt_actual)         # before the distributions change: its Hamiltonian is that of the start
 
         # Time integration. With zero modes the exponential steps take them as state
         # variables (_zero_mode_system): a zero mode and the grid it exchanges with are stepped
@@ -2612,7 +3124,7 @@ class BEST:
                 self.interpolators[sp] = ExtrapolatingInterp(
                     self.r_grids[sp], self.distributions_1d[sp], mass=self.species_mass.get(sp, 0.0),
                     stat=self.species_config.get(sp, 'boson'), a=a_end)
-            self._set_zero_modes(zms, x[off:])
+            self._set_zero_modes(zms, x[len(x) - len(zms):])
         if method == 'euler':
             if self.world_rank == 0:
                 for species in self.species_list:
@@ -2676,8 +3188,11 @@ class BEST:
             # Gamma). Dropped/noisy modes have gain=loss=0 -> A=Gamma=0 -> held.
             if self.world_rank == 0:
                 if self._zero_mode_terms:               # with zero modes: the extended system, f + dt phi1(dt J) F
-                    x0, F, Jx, zms = self._zero_mode_system(sps, k1, self.gain_rates, self.loss_rates, self._zero_mode_terms)
-                    unpack(x0 + _phi_apply(Jx, F, dt_actual), zms)
+                    x0, F, Jx, zms = self._zero_mode_system(species_x, rates_x, self.gain_rates, self.loss_rates, self._zero_mode_terms)
+                    x_new = x0 + _phi_apply(Jx, F, dt_actual)
+                    unpack(x_new, zms)
+                    if joined:
+                        self._set_multiplets(x_new[sum(sizes):len(x_new) - len(zms)], a_end, method)
                 for species in ([] if self._zero_mode_terms else self.species_list):
                     self.distributions_1d[species] = exprb_update(
                         self.distributions_1d[species],
@@ -2712,6 +3227,7 @@ class BEST:
             self.interpolators = self.world_comm.bcast(self.interpolators, root=0)
             self.zero_mode = self.world_comm.bcast(self.zero_mode, root=0)
             k2, _, _ = self._compute_rates_vegas(active_processes, t=self.current_time + dt_actual)
+            A2, Gamma2 = assemble(None if zms_x else self.gain_rates, self.loss_rates, k2)
             if self.world_rank == 0:
                 if zms_x:
                     F2 = self._zero_mode_system(sps, k2, self.gain_rates, self.loss_rates, self._zero_mode_terms)[1]
@@ -2719,11 +3235,8 @@ class BEST:
                     self._floor_report(x_new, x0, sps, sizes, 'exprb2')
                     unpack(x_new, zms_x)
                 for species in ([] if zms_x else self.species_list):
-                    A2, Gamma2 = assemble_A_Gamma(
-                        self.distributions_1d[species], self.gain_rates[species],
-                        self.loss_rates[species], self.species_config.get(species, 'boson'))
                     f_new = exprb2_update(f_original[species], A_dict[species], Gamma_dict[species],
-                                          A2, Gamma2, dt_actual)
+                                          A2[species], Gamma2[species], dt_actual)
                     neg = f_new < 0.0
                     if neg.any():
                         q = self.r_grids[species]; w = grid_weights(q) * q * q
@@ -2747,11 +3260,12 @@ class BEST:
             # exponential, dt * lambda_noise << 1 (see the max Re(dt J) line under
             # verbose); for Hubble-paced steps of a very stiff process exprb_seq,
             # which is positive and stable independently of the noise, remains the
-            # method of choice.
+            # method of choice. The species with flavors are part of the system:
+            # their nodes are coupled to each other and to the other species.
             if self.world_rank == 0:
                 # the full Jacobian over all species; with zero modes the extended system of _zero_mode_system
-                x0, F, Jx, zms = self._zero_mode_system(sps, k1, self.gain_rates, self.loss_rates,
-                                                     self._zero_mode_terms, self.jacobian)
+                x0, F, Jx, zms = self._zero_mode_system(species_x, rates_x, self.gain_rates, self.loss_rates,
+                                                     self._zero_mode_terms, J_x)
                 x_new = x0 + _phi_apply(Jx, F, dt_actual)
                 # Negative occupations are set to the floor; the number moved by this
                 # per species is reported as a diagnostic of the linearization.
@@ -2762,6 +3276,7 @@ class BEST:
                           f"J entries zeroed/kept (|J| < {self.J_SIG} sigma) = "
                           f"{self.error_stats.get('J_zeroed', 0)}/{self.error_stats.get('J_kept', 0)}", flush=True)
                 unpack(x_new, zms)
+                self._set_multiplets(x_new[sum(sizes):len(x_new) - len(zms)], a_end, method)
 
         elif method == 'exprb_seq':
             # Sequential (Gauss-Seidel) exponential splitting: each process
@@ -2810,21 +3325,22 @@ class BEST:
                         self.interpolators, root=0)
                     self.zero_mode = self.world_comm.bcast(self.zero_mode, root=0)
                     self._compute_rates_vegas(list(unit), t=self.current_time)
+                gain_u = loss_u = net_u = terms_u = None
                 if self.world_rank == 0:
                     gain_u = {sp: sum(self.gain_rates_by_process[p][sp] for p in unit) for sp in sps}
                     loss_u = {sp: sum(self.loss_rates_by_process[p][sp] for p in unit) for sp in sps}
+                    net_u = {sp: gain_u[sp] - loss_u[sp] for sp in sps}
                     terms_u = [k for k, t in enumerate(self._zero_mode_terms) if t[0] in unit]
+                A_u, Gamma_u = assemble(None if terms_u else gain_u, loss_u, net_u)
+                if self.world_rank == 0:
                     a_end = self.scale_factor(self.current_time + dt_actual if i == len(order) - 1 else self.current_time)
                     if terms_u:                    # with zero modes: the unit's extended system
                         x0, F, Jx, zms = self._zero_mode_system(
-                            sps, {sp: gain_u[sp] - loss_u[sp] for sp in sps}, gain_u, loss_u,
-                            [self._zero_mode_terms[k] for k in terms_u])
+                            sps, net_u, gain_u, loss_u, [self._zero_mode_terms[k] for k in terms_u])
                         unpack(x0 + _phi_apply(Jx, F, dt_actual), zms)
                     for species in ([] if terms_u else sps):
-                        stat = self.species_config.get(species, 'boson')
-                        A_p, G_p = assemble_A_Gamma(self.distributions_1d[species], gain_u[species], loss_u[species], stat)
                         self.distributions_1d[species] = exprb_update(
-                            self.distributions_1d[species], A_p, G_p, dt_actual)
+                            self.distributions_1d[species], A_u[species], Gamma_u[species], dt_actual)
                         self.interpolators[species] = ExtrapolatingInterp(
                             self.r_grids[species], self.distributions_1d[species],
                             mass=self.species_mass.get(species, 0.0),
@@ -2845,6 +3361,7 @@ class BEST:
             self.distributions_1d, root=0)
         self.interpolators = self.world_comm.bcast(self.interpolators, root=0)
         self.zero_mode = self.world_comm.bcast(self.zero_mode, root=0)
+        self.density = self.world_comm.bcast(self.density, root=0)
 
         self.current_time += dt_actual
         self.step_count += 1
@@ -2868,6 +3385,101 @@ class BEST:
             print(f"{'=' * 60}", flush=True)
 
         return k1
+
+    def _advance_multiplet(self, sp, dt):
+        """rho of the species with flavors sp after the exponential step dt, and the Hamiltonian of the step. With
+        the potentials Pi+ of the gain and Pi- of the loss (the rate pass) and the Hamiltonian H, the collision term
+        {Pi+, 1 + eta rho}/2 - {Pi-, rho}/2 and -i [H, rho] together are, at each node,
+            d rho / dt = Pi+ - K rho - rho K^dagger,      K = (Pi- - eta Pi+)/2 + i H.
+        With Pi+, Pi- and H frozen over the step its solution is
+            rho' = e^{-K dt} rho e^{-K^dagger dt} + int_0^dt e^{-K s} Pi+ e^{-K^dagger s} ds:
+        positive for a positive rho and Pi+, whatever K and dt, so whatever the Monte Carlo noise of the potentials
+        (for a fermion 1 - rho obeys the same equation with Pi- in the place of Pi+, so rho stays below 1). With one
+        flavor it is exprb_update with A = Pi+ and Gamma = Pi- - eta Pi+. It is computed in the real coordinates x
+        of rho (_hermitian_basis), d x / dt = g + L x with g those of Pi+ and L the matrix of rho -> -K rho - rho K^dagger:
+        x' = x + dt phi1(dt L) (g + L x), by _phi_apply."""
+        x, g, L, H = self._multiplet_system(sp)
+        for i in range(len(x)):
+            x[i] += _phi_apply(L[i], g[i] + L[i] @ x[i], dt)
+        return _matrices(_hermitian_basis(H.shape[-1]), x), H
+
+    def _multiplet_system(self, sp):
+        """(x, g, L, H) of the species with flavors sp: the coordinates x[node, a] of rho, d x / dt = g + L x at
+        each node (_advance_multiplet) and the Hamiltonian."""
+        rho = self.density[sp]
+        basis = _hermitian_basis(rho.shape[-1])
+        H = self.hamiltonian[sp][0](self) if sp in self.hamiltonian else np.zeros_like(rho)
+        g = self.gain_potentials[sp]
+        K = 0.5 * _matrices(basis, self.loss_potentials[sp] - self.interpolators[sp].eta * g) + 1j * H
+        return _coordinates(basis, rho), g, _generator(basis, K), H
+
+    def _multiplet_rates(self, sp):
+        """exprb_full: the rates of the coordinates of rho, node by node, and their rows of the Jacobian. The rates
+        are g + L x of _multiplet_system. The rows of the collision term come from the rate pass (_flavor_pack),
+        every leg alike and the species' own node among them, as for a species without flavors; the turn by the
+        Hamiltonian, -i [H, .], is added on each node's own block, and -i [dH, rho] for a Hamiltonian given with
+        its derivative (set_hamiltonian)."""
+        x, g, L, H = self._multiplet_system(sp)
+        if not self._want_jacobian:                               # exprb with a zero-mode term of the species: the rates alone
+            return (g + np.einsum('iab,ib->ia', L, x)).reshape(-1), None
+        basis, rho, offsets = _hermitian_basis(H.shape[-1]), self.density[sp][:, None], self._jacobian_offsets()
+        J = self.jacobian[sp].copy()
+        J[self._own_blocks(sp)] += _generator(basis, 1j * H)
+        jacobian = self.hamiltonian[sp][1] if sp in self.hamiltonian else None
+        for sp2, dH in ({} if jacobian is None else jacobian(self)).items():
+            if sp2 in offsets:                                    # a prescribed species has no columns
+                dH = np.moveaxis(dH, -1, 1)                       # [node, k, i, j]
+                J[:, offsets[sp2]:offsets[sp2] + dH.shape[1]] += _coordinates(basis, -1j * (dH @ rho - rho @ dH)).swapaxes(1, 2).reshape(x.size, -1)
+        return (g + np.einsum('iab,ib->ia', L, x)).reshape(-1), J
+
+    def _set_multiplets(self, x, a, method):
+        """The species with flavors from their part of the state vector of a step that takes them into its system
+        (exprb_full; exprb with a zero-mode term of theirs). That step is not positive by construction: occupations
+        (the eigenvalues of rho) below zero are set to the floor and those of a fermion past 1 to F_FERMION_MAX, and
+        the number moved is reported, as _floor_report and _fermion_ceiling do for a species without flavors."""
+        for sp, rho0 in self.density.items():
+            stat = self.species_config[sp]
+            rho = _matrices(_hermitian_basis(rho0.shape[-1]), x[:rho0.size].reshape(len(rho0), -1))
+            x = x[rho0.size:]
+            f, U = np.linalg.eigh(rho)
+            f_in = np.where(f < 0.0, self.f_floor, np.minimum(f, F_FERMION_MAX if stat == 'fermion' else np.inf))
+            if (f_in != f).any():
+                q = self.r_grids[sp]; w = grid_weights(q) * q * q
+                moved = w @ np.abs(f_in - f).sum(axis=1) / (w @ np.trace(rho0, axis1=1, axis2=2).real)
+                if moved > np.finfo(float).eps:                   # below it: the rounding of an empty direction
+                    print(f"    {method}: {(f_in != f).sum()} occupations of {sp} (eigenvalues of rho) outside their range "
+                          f"set to its ends; number moved {moved:.1e}", flush=True)
+                rho = (U * f_in[:, None, :]) @ U.conj().swapaxes(1, 2)
+            self.density[sp] = rho
+            self.interpolators[sp] = MatrixInterp(self.r_grids[sp], rho, mass=self.species_mass.get(sp, 0.0), stat=stat, a=a)
+
+    def _multiplet_change(self, sp, dt):
+        """The change of a species with flavors in the step dt as the dt controller counts it: that of the collisions
+        alone, relative to rho in each of its directions,
+            max over the nodes of || rho^-1/2 (e^{iH dt} rho' e^{-iH dt} - rho) rho^-1/2 ||_2.
+        The turn by H is undone before the comparison: the step solves it exactly whatever dt, as it does the damping
+        of a scalar species, whose controller counts the realized change for the same reason. With one flavor, and
+        with several that do not mix, it is the scalar rule |df|/f. An occupation below f_seed times the trace of
+        rho at its node counts as that: an empty direction is measured as if it were seeded (H can fill it without
+        any production, so the state itself is seeded only where it is all zero, _seed_from_production). What it
+        cannot see: a Hamiltonian or a potential that depends on the coherence of the species itself is frozen over
+        the step, and dt has to resolve it."""
+        rho = self.density[sp]
+        new, H = self._advance_multiplet(sp, dt)
+        w, V = np.linalg.eigh(H)
+        U = (V * np.exp(1j * dt * w)[:, None, :]) @ V.conj().swapaxes(1, 2)
+        f, V = np.linalg.eigh(rho)
+        f = np.maximum(f, np.maximum(self.f_seed * f.sum(axis=1, keepdims=True), F_CHANGE_FLOOR))
+        r = (V / np.sqrt(f)[:, None, :]) @ V.conj().swapaxes(1, 2)
+        return np.abs(np.linalg.eigvalsh(r @ (U @ new @ U.conj().swapaxes(1, 2) - rho) @ r)).max()
+
+    def _step_multiplets(self, dt):
+        """The exponential step of the species with flavors (_advance_multiplet): all from the state at the start."""
+        a_end = self.scale_factor(self.current_time + dt)
+        self.density = {sp: self._advance_multiplet(sp, dt)[0] for sp in self.density}
+        for sp, rho in self.density.items():
+            self.interpolators[sp] = MatrixInterp(self.r_grids[sp], rho, mass=self.species_mass.get(sp, 0.0),
+                                                  stat=self.species_config[sp], a=a_end)
 
     # ------------------------------------------------------------------
     # Time stepping (Analytical, 2->2 only)
@@ -2896,7 +3508,7 @@ class BEST:
         if adapt_dt and self.world_rank == 0:
             for species in self.species_list:
                 f = self.distributions_1d[species]
-                f_safe = np.maximum(f, 1e-30)
+                f_safe = np.maximum(f, F_CHANGE_FLOOR)
                 dlogf_max = np.max(np.abs(dt * k1[species] / f_safe))
                 if dlogf_max > self.max_rel_change:
                     ratio = self.max_rel_change / dlogf_max
@@ -2955,6 +3567,8 @@ class BEST:
                 self.r_grids[species], self.distributions_1d[species],
                 mass=self.species_mass.get(species, 0.0),
                 stat=self.species_config.get(species, 'boson'), a=self.scale_factor(self.current_time + dt_actual))
+        else:
+            raise ValueError(f"unknown method '{method}' (expected 'euler' or 'heun')")
 
         # Broadcast
         self.distributions_1d = self.world_comm.bcast(
@@ -2993,6 +3607,7 @@ class BEST:
 
         Appends distribution, number density, and energy density
         for every species in self.species_list, plus the current time.
+        A species with flavors: its density matrix rho[node, i, j] under 'rho'.
         Returns the moments dict so callers can print diagnostics
         without calling compute_moments() again.
 
@@ -3001,11 +3616,11 @@ class BEST:
             print(f"E = {m['phi']['e']}")
         """
         moments = self.compute_moments()
-        for species in self.species_list:
+        for species in self.species_list + list(self.density):
+            state, key = (self.density, 'rho') if species in self.density else (self.distributions_1d, 'f')
             if species not in history:
-                history[species] = {'f': [], 'n': [], 'e': [], 'm': []}
-            history[species]['f'].append(
-                self.distributions_1d[species].copy())
+                history[species] = {key: [], 'n': [], 'e': [], 'm': []}
+            history[species][key].append(state[species].copy())
             history[species]['n'].append(moments[species]['n'])
             history[species]['e'].append(moments[species]['e'])
             history[species]['m'].append(self.species_mass[species])
@@ -3030,13 +3645,15 @@ class BEST:
         where g = species_dof (internal degrees of freedom).
         d^3q = 4pi q^2 dq after angular integration.
         For H=0 (a=1), these reduce to physical quantities.
+        A species with flavors: f = Tr rho, all its flavors together.
         """
         moments = {}
         a = self.scale_factor(self.current_time)
         for s, func in self.species_mass_func.items():
             self.species_mass[s] = func(self.current_time)
-        for species in self.species_list:
-            f = self.distributions_1d[species]
+        for species in self.species_list + list(self.density):
+            f = (np.trace(self.density[species], axis1=1, axis2=2).real if species in self.density
+                 else self.distributions_1d[species])
             r_grid = self.r_grids[species]
             m = self.species_mass.get(species, 0.0)
             g = self.species_dof.get(species, 1)
@@ -3096,6 +3713,8 @@ class BEST:
             'vegas_integrators': integ_all,
             'n_r_parallel': self.n_r_parallel,
             'zero_mode': self.zero_mode,
+            'density': self.density,
+            'hamiltonian': {name: tuple(getattr(f, '__name__', None) for f in pair) for name, pair in self.hamiltonian.items()},
         }
         dirname = os.path.dirname(filename)
         if dirname:
@@ -3105,14 +3724,15 @@ class BEST:
         os.replace(filename + '.tmp', filename)     # a killed job never leaves a truncated checkpoint
         print(f"Checkpoint saved: {filename}")
 
-    def load_checkpoint(self, filename, matrix_elements_squared=None, custom_terms=None):
+    def load_checkpoint(self, filename, matrix_elements_squared=None, custom_terms=None, hamiltonians=None):
         """Load checkpoint. COLLECTIVE: must be called by ALL ranks together.
         Pass matrix_elements_squared={'process or function name': func} to restore
         the |M|^2 functions (needed for lambdas, closures and partials), with
         {'process name': (func, func_backward)} for a process with its own reverse
-        |M|^2, and custom_terms={'term name': func or (func, jacobian)} for the
-        custom terms; otherwise all are looked up by function name in the caller's
-        globals.
+        |M|^2, custom_terms={'term name': func or (func, jacobian)} for the
+        custom terms, and hamiltonians={'species': func or (func, jacobian)} for the Hamiltonians of the
+        species with flavors; otherwise all are looked up by function name in the
+        caller's globals.
 
         Memory: the heavy payload (per-group vegas integrators; ~MB each,
         x groups x processes x 2 directions) is NOT broadcast. Rank 0 pops it
@@ -3168,15 +3788,16 @@ class BEST:
 
         self.species_config = state['species_config']
         self.species_mass = state['species_mass']
-        self.species_list = list(self.species_config.keys())
+        self.density = state.get('density', {})
+        self.species_list = [s for s in self.species_config if s not in self.density]
         self.species_dof = state['species_dof']
         self.species_antiparticle = state.get('species_antiparticle', {})
         self.q_min = state['q_min']
         self.q_max = state['q_max']
         self.n_grid = state['n_grid']
         self.distributions_1d = state['distributions_1d']
-        self._empty_species = {s for s in self.species_list
-                               if np.max(self.distributions_1d[s]) <= self.f_floor}
+        self._empty_species = ({s for s in self.species_list if np.max(self.distributions_1d[s]) <= self.f_floor}
+                               | {s for s, rho in self.density.items() if np.abs(rho).max() <= self.f_floor})
         self.r_grids = state['r_grids']
         self.current_time = state['current_time']
         self.step_count = state['step_count']
@@ -3235,11 +3856,25 @@ class BEST:
             if self.world_rank == 0:
                 print(f"  Restored custom term: {name}")
 
+        self.hamiltonian = {}
+        for name, (func_name, jac_name) in state.get('hamiltonian', {}).items():
+            entry = (hamiltonians or {}).get(name)
+            if entry is None:
+                entry = (caller_globals.get(func_name), caller_globals.get(jac_name) if jac_name else None)
+            func, jac = entry if isinstance(entry, tuple) else (entry, None)
+            if func is None:
+                raise ValueError(f"cannot restore the Hamiltonian of '{name}': pass it in hamiltonians={{'{name}': func}} "
+                                 f"or {{'{name}': (func, jacobian)}}")
+            self.hamiltonian[name] = (func, jac)
+
         for species in self.species_list:
             self.interpolators[species] = ExtrapolatingInterp(
                 self.r_grids[species], self.distributions_1d[species],
                 mass=self.species_mass.get(species, 0.0),
                 stat=self.species_config.get(species, 'boson'), a=self.scale_factor(self.current_time))
+        for species, rho in self.density.items():
+            self.interpolators[species] = MatrixInterp(self.r_grids[species], rho, mass=self.species_mass.get(species, 0.0),
+                                                       stat=self.species_config[species], a=self.scale_factor(self.current_time))
 
         return state.get('history', None)
 
@@ -3373,7 +4008,7 @@ class CollisionIntegral2to2Analytical:
         self.masses = masses if masses is not None else [0.0, 0.0, 0.0, 0.0]
         self.n_F = n_F
         if grid == 'log':
-            self.p_grid = np.logspace(np.log10(q_min), np.log10(q_max), n_F)
+            self.p_grid = np.geomspace(q_min, q_max, n_F)
         else:
             self.p_grid = np.linspace(q_min, q_max, n_F)
         self._F_BW = {}

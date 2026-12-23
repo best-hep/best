@@ -1,5 +1,84 @@
 # Changelog
 
+### v1.3.9
+- Flavor coherence: a species whose flavors mix is evolved as its density
+  matrix ρ(q), a hermitian N × N matrix at every grid point
+  (`initialize_multiplet`; the state is `solver.density[species]`). A process
+  with such legs takes the flavor structure of its amplitude,
+  `add_process(..., flavor=[T_1, …, T_K])` for
+  `M[i_1 … i_n](p) = Σ_k T_k[i_1 … i_n] A_k(p)`, and its
+  `matrix_element_squared` returns K_kl = Σ A_k* A_l. The collision term of a
+  species is C = ½ {Π⁺, 1 + η ρ} − ½ {Π⁻, ρ}; the matrices Π± are integrated
+  by Vegas from the amplitude and the density matrices of the other legs, for
+  any number of legs and any statistics, nonlinear in all of them.
+  `set_hamiltonian` adds −i [H, ρ]. The steps are `exprb` (node by node, with
+  the Hamiltonian and the damping in the exponential) and `exprb_full` (the
+  Jacobian over all species, with dH/dρ if given). CP-conjugate pairs,
+  `mesq_backward`, legs in the zero mode of a boson without flavors, custom
+  terms (the pair Π⁺, Π⁻ in place of gain and loss), seeding, the step
+  control, history (`'rho'`), moments and checkpoints (`hamiltonians=`)
+  include species with flavors. The limits are listed in `README4AI.md`.
+  `examples/flavor_mixing.py`, `scripts/check_density_matrix.py`.
+- With one flavor a run reproduces the run of the species without flavors to
+  rounding, and so do flavors that do not mix against one species per flavor
+  on the same samples; with `exprb_full` only if every Jacobian entry is kept
+  (`J_SIG = 0`) (`scripts/check_density_matrix.py`). Runs without flavors are
+  not changed by this; the grid ends below move some of them at the level of
+  rounding.
+- Fixed: the ends of a logarithmic grid could miss `q_min` and `q_max` in the
+  last digit (the grid was `np.logspace` of the rounded logarithms; with
+  `q_max = 20` its top node was 20.000000000000004). A table of the initial
+  distribution that ends at `q_max` then had its top node filled by the
+  extrapolation and not by the table's own value (f ∝ q⁻³ on [0.1, 20]: 0.84
+  of it), and likewise at `q_min`. The grids are now
+  `np.geomspace(q_min, q_max, n_grid)`: both ends exact, the nodes between
+  them the same numbers as before. A run whose end nodes move by this last
+  digit changes at the level of rounding (the examples: 1e-15 to 2e-13 of f);
+  a grid whose ends were exact is unchanged.
+- Fixed: `grid_weights` on a logarithmic grid of exactly four points gave the
+  first node 17/24 of h q where the 3/8 rule has 3/8. Every other grid size
+  is unchanged.
+- Fixed: `exprb_seq` stepped a negative gain or loss without a message. The
+  exponential steps make their A and Γ of a gain ≥ 0 and a loss ≥ 0 and clip
+  both at zero (`assemble_A_Gamma`). `exprb`, `exprb2` and `exprb_full`
+  compared the result with the net rate of the first pass and stopped on a
+  difference; `exprb_seq` did not, nor did the second pass of `exprb2`. A
+  custom term that returned its net rate as the gain ran through `exprb_seq`
+  to a wrong result (a relaxation term: n/n₀ = 1.001 after three steps where
+  0.895 is right), and so did a process with a negative reverse |M|² stepped
+  on its own (the remainder processes of a CPT pair, in a unit without
+  zero-mode terms: f_l − f_l̄ with the wrong sign after two steps). Every
+  step that is made of A and Γ now goes through the one check, each unit of
+  `exprb_seq` and the second pass of `exprb2` included, and a negative gain
+  or loss stops it with a `ValueError` that says so (before:
+  `AssertionError: exprb slot alignment broken`, which named the solver as
+  the cause). A step of the extended system (zero-mode terms) takes the net
+  rate and is as before. Runs that pass the check are unchanged bit for bit.
+- Fixed: `evolve_step_analytical` (the step of the semi-analytical 2 → 2
+  benchmark) with a `method` other than `'euler'` or `'heun'` took no step
+  and still advanced the time and the step count; it now raises a
+  `ValueError`. Two statements in `besthep.py` corrected: `exprb_full` makes
+  one rate pass per step with one more set of samples per integration (the
+  docstring said one extra pass), and the Vegas domain has 3 n − 2
+  dimensions for n sampled legs (a comment said 3 n − 1).
+- `ExtrapolatingInterp` takes the transformation of its data from a method
+  (`_y_from_f`), which the interpolation of a density matrix replaces. The
+  smallest occupation that a rate is divided by, 1e-30, has a name
+  (`F_CHANGE_FLOOR`).
+- `scripts/check_conjugate.py`: two forms on different samples are compared
+  by the means of two runs each, one in either direction over the grid,
+  against the standard error from the spreads of those runs. The former
+  criterion, one run of each against the spread of two runs of the reference
+  at the worst node, failed a line by chance in about one run in six (the
+  script then ended with 54/55).
+- Documentation: `README.md` is now the short introduction. Everything else
+  is in one file, `README4AI.md`, written for AI assistants and as the
+  reference for a person: the text that the README held on each feature,
+  the conventions, the calls of a run script with their arguments, the
+  limits, how the solver works (the exact kinematics, the Monte Carlo
+  estimate of a rate, the steps), every function, number, attribute and
+  message of `besthep.py`, and the known open points.
+
 ### v1.3.8
 - Fixed: on a grid that spans many decades, the rates of a process with four
   or more legs missed part of the integral, and a run lost particles (seen
